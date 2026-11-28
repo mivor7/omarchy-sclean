@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mivor7.sclean",
+  "name": "sclean",
+  "version": "1.0.0",
+  "author": "m",
+  "license": "MIT",
+  "description": "Bar widget that shows reclaimable disk space and runs sclean only after you confirm.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "sclean",
+    "description": "See reclaimable space, preview user-space cleanup, or open the full sclean tool",
+    "category": "System",
+    "aliases": ["cleanup", "clean", "sclean"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

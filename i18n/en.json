@@ -1,0 +1,22 @@
+{
+  "tooltipIdle": "System cleanup",
+  "tooltip": "About %1 reclaimable",
+  "title": "Cleanup",
+  "disk": "Disk %1% · %2 free",
+  "memory": "Memory %1% · %2 available",
+  "junk": "About %1 reclaimable, including root caches",
+  "junkUnknown": "Scan has not finished yet",
+  "scanning": "Scanning caches",
+  "refresh": "Refresh",
+  "preview": "Preview user files",
+  "clean": "Clean user files",
+  "cleanConfirm": "Click again to delete",
+  "openTui": "Open full cleanup",
+  "cleanHint": "Click again to delete user-space caches. Package caches and other root tasks stay in the full cleanup.",
+  "failed": "That step did not finish",
+  "freed": "Freed %1",
+  "nothing": "Nothing to remove",
+  "previewEmpty": "Nothing reclaimable in user-space caches",
+  "working": "Working",
+  "fullHint": "Full cleanup runs in a terminal, where root tasks can ask for sudo."
+}

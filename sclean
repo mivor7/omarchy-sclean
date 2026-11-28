@@ -1,0 +1,2880 @@
+#!/usr/bin/env python3
+"""
+sclean — System Cleanup & Session Boost TUI/CLI for Arch Linux
+Tailored for Hyprland + Quickshell, Btrfs + Snapper, zram, pacman/yay/Shelly,
+mise, Flatpak, Electron/VS Code/Claude, DFX, and Intel Mesa.
+"""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import curses
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+VERSION = "2.0.0"
+
+# ─────────────────────────────────────────────────────────
+#  UTILITY HELPERS
+# ─────────────────────────────────────────────────────────
+
+def _run(cmd, timeout=60):
+    """Run a command quietly, return CompletedProcess."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+
+def _has(cmd):
+    """Check if a command exists on PATH."""
+    return shutil.which(cmd) is not None
+
+
+def _has_sudo():
+    """Return True if root or sudo credentials are cached non-interactively."""
+    if os.geteuid() == 0:
+        return True
+    return _run(["sudo", "-n", "true"], timeout=5).returncode == 0
+
+
+def _sudo_cmd(cmd, timeout=60):
+    """Run a command as root (directly if euid==0, otherwise via sudo -n)."""
+    if os.geteuid() == 0:
+        return _run(cmd, timeout=timeout)
+    return _run(["sudo", "-n"] + list(cmd), timeout=timeout)
+
+
+def _dir_size_kb(path):
+    """Return apparent disk usage of a path in KB."""
+    p = Path(path)
+    try:
+        if not p.exists():
+            return 0
+    except OSError:
+        return 0
+    try:
+        r = subprocess.run(["du", "-sk", str(p)],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and r.stdout.strip():
+            return int(r.stdout.split()[0])
+    except (subprocess.TimeoutExpired, ValueError, IndexError, OSError):
+        pass
+    total = 0
+    try:
+        if p.is_file():
+            return p.stat().st_size // 1024
+        for dirpath, _, filenames in os.walk(str(p)):
+            for f in filenames:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total // 1024
+
+
+def _rmtree_force(path):
+    """Remove a directory tree, making read-only files/dirs (e.g. Go mod caches) writable."""
+    def _on_err(func, p, _exc):
+        try:
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, 0o700)
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onexc=_on_err)
+
+
+def _rm_contents(path, keep_names=()):
+    """Remove all contents of a user-owned directory, optionally keeping names."""
+    p = Path(path)
+    if not p.is_dir():
+        return
+    keep = set(keep_names)
+    for item in p.iterdir():
+        if item.name in keep:
+            continue
+        try:
+            if item.is_dir() and not item.is_symlink():
+                _rmtree_force(item)
+            else:
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _find(*args, timeout=30):
+    """Run find command, return list of matching paths."""
+    try:
+        r = subprocess.run(["find"] + [str(a) for a in args],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=timeout)
+        return [f for f in r.stdout.strip().split("\n") if f] if r.stdout.strip() else []
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+
+
+def _parse_size_to_kb(value_str, unit_str):
+    """Convert a numeric size + unit (B/KiB/MiB/GiB/KB/MB/GB) to KB."""
+    try:
+        val = float(value_str)
+    except ValueError:
+        return 0
+    u = unit_str.lower()
+    if u in ("b", "bytes"):
+        return int(val / 1024)
+    if u in ("k", "kb", "kib"):
+        return int(val)
+    if u in ("m", "mb", "mib"):
+        return int(val * 1024)
+    if u in ("g", "gb", "gib"):
+        return int(val * 1024 * 1024)
+    if u in ("t", "tb", "tib"):
+        return int(val * 1024 * 1024 * 1024)
+    return 0
+
+
+def _parse_paccache_dry_kb(stdout):
+    """Parse paccache dry-run output for saved KB and candidate count."""
+    count = 0
+    kb = 0
+    m = re.search(r"(\d+)\s+candidates?\s+\(disk space saved:\s*([0-9.]+)\s*([A-Za-z]+)\)", stdout)
+    if m:
+        count = int(m.group(1))
+        kb = _parse_size_to_kb(m.group(2), m.group(3))
+    return count, kb
+
+
+def _plural(n, singular, plural=None):
+    return f"{n} {singular if n == 1 else (plural or singular + 's')}"
+
+
+def _running_pkg_manager():
+    """Return the name of a running package manager if any, else None."""
+    for proc in ("pacman", "yay", "paru", "shelly"):
+        r = _run(["pgrep", "-x", proc], timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return proc
+    return None
+
+
+def human(n):
+    """Human-readable size from bytes."""
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024:
+            if u == "B":
+                return f"{int(n)} B"
+            return f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+def human_kb(kb):
+    """Human-readable size from KB."""
+    return human(kb * 1024)
+
+
+# ─────────────────────────────────────────────────────────
+#  CLEANUP RESULT HELPERS
+# ─────────────────────────────────────────────────────────
+
+def _result(status="clean", detail="", freed_kb=0):
+    return {"status": status, "detail": detail, "freed_kb": max(0, int(freed_kb))}
+
+
+def _clean(detail="nothing to clean"):
+    return _result("clean", detail, 0)
+
+
+def _freed(kb, detail=""):
+    return _result("freed", detail or f"freed {human_kb(kb)}", kb)
+
+
+def _scanned(detail, freed_kb=0):
+    return _result("scanned", detail, freed_kb)
+
+
+def _skipped(detail="not installed"):
+    return _result("skipped", detail, 0)
+
+
+# ─────────────────────────────────────────────────────────
+#  PROCESS & MEMORY HELPERS (HYPRLAND / WAYLAND SAFE)
+# ─────────────────────────────────────────────────────────
+
+# Processes that must NEVER be terminated by stale-procs or heavy-apps.
+# Includes both full names and 15-char Linux /proc/<pid>/status truncations.
+_DESKTOP_PROTECTED = {
+    # Compositor & desktop shell
+    "Hyprland", "hyprland", "start-hyprland", "quickshell", "qs", "omarchy-shell",
+    "Xwayland", "uwsm", "owed",
+    "hypridle", "hyprsunset", "hyprlock", "hyprpaper", "swaybg",
+    # Desktop portals, audio, input, keyring, system bus
+    "systemd", "dbus-broker", "dbus-broker-lau", "dbus-daemon",
+    "pipewire", "pipewire-pulse", "wireplumber", "fcitx5",
+    "udiskie", "herdr", "polkitd", "bt-agent",
+    "xdg-desktop-portal", "xdg-desktop-por",
+    "xdg-document-portal", "xdg-document-po",
+    "xdg-permission-store", "xdg-permission-",
+    "gnome-keyring-daemon", "gnome-keyring-d",
+    "at-spi-bus-launcher", "at-spi-bus-laun", "at-spi2-registryd",
+    "gvfsd", "gvfsd-fuse", "gvfsd-metadata",
+    "gvfs-udisks2-volume-monitor", "gvfs-udisks2-vo",
+    "gvfs-mtp-volume-monitor", "gvfs-mtp-volume",
+    "dconf-service", "dconf", "localsearch-3", "flatpak-session",
+    # Terminals, shells, and AI/dev session hosts
+    "foot", "footclient", "ghostty", "kitty", "alacritty", "wezterm-gui",
+    "fish", "bash", "zsh", "sh", "tmux",
+    "sclean", "python3", "python", "agy", "antigravity", "claude", "grok",
+}
+
+# Known heavy user applications offered in opt-in `heavy-apps` / `--boost-hard`.
+_HEAVY_COMM = {
+    "chrome", "chromium", "chrome_crashpad", "firefox", "firefox-bin",
+    "zen-bin", "brave", "vivaldi-bin", "msedge", "opera",
+    "slack", "discord", "telegram", "telegram-desk", "telegram",
+    "code", "code-oss", "codium", "cursor", "obsidian",
+    "spotify", "teams", "zoom", "obs", "electron",
+}
+
+
+def _ancestor_pids():
+    """Return set of PIDs from this process up to PID 1 so we never kill our caller."""
+    ancestors = {os.getpid(), os.getppid()}
+    pid = os.getppid()
+    for _ in range(64):
+        if pid <= 1:
+            break
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+            ppid = 0
+            for line in status.splitlines():
+                if line.startswith("PPid:"):
+                    ppid = int(line.split(":", 1)[1].strip())
+                    break
+            if ppid <= 1 or ppid in ancestors:
+                break
+            ancestors.add(ppid)
+            pid = ppid
+        except (OSError, ValueError):
+            break
+    return ancestors
+
+
+def _proc_cmdline_base(entry):
+    """Best-effort argv[0] basename from /proc/<pid>/cmdline."""
+    try:
+        raw = (entry / "cmdline").read_bytes()
+        if not raw:
+            return ""
+        arg0 = raw.split(b"\0", 1)[0].decode("utf-8", errors="ignore")
+        return os.path.basename(arg0)
+    except OSError:
+        return ""
+
+
+def _meminfo_kb():
+    """Parse /proc/meminfo -> {key: value_kb}."""
+    info = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                key, rest = line.split(":", 1)
+                try:
+                    info[key] = int(rest.strip().split()[0])
+                except (ValueError, IndexError):
+                    pass
+    except OSError:
+        pass
+    return info
+
+
+def mem_summary():
+    """Return structured RAM and zram telemetry."""
+    m = _meminfo_kb()
+    total = m.get("MemTotal", 0) * 1024
+    avail = m.get("MemAvailable", m.get("MemFree", 0)) * 1024
+    used = max(0, total - avail)
+    pct = (used / total * 100) if total > 0 else 0
+    z_orig, z_compr = _zram_used_kb()
+    return {
+        "total": total,
+        "used": used,
+        "avail": avail,
+        "pct": pct,
+        "zram_orig": z_orig * 1024,
+        "zram_compr": z_compr * 1024,
+    }
+
+
+def _zram_used_kb():
+    """Return (orig_kb, compr_kb) if zram0 is active."""
+    mm_stat = Path("/sys/block/zram0/mm_stat")
+    if not mm_stat.is_file():
+        return 0, 0
+    try:
+        parts = mm_stat.read_text().split()
+        orig_bytes = int(parts[0])
+        compr_bytes = int(parts[1])
+        return orig_bytes // 1024, compr_bytes // 1024
+    except (OSError, ValueError, IndexError):
+        return 0, 0
+
+
+def _find_stale_procs():
+    """Non-critical user processes whose binary was deleted (upgrade leftovers)."""
+    uid = os.getuid()
+    ancestors = _ancestor_pids()
+    stale = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in ancestors:
+            continue
+        try:
+            status = (entry / "status").read_text()
+            lines = {l.split(":")[0]: l.split(":", 1)[1].strip()
+                     for l in status.split("\n") if ":" in l}
+            if int(lines.get("Uid", "").split()[0]) != uid:
+                continue
+            exe = os.readlink(str(entry / "exe"))
+            if "(deleted)" not in exe:
+                continue
+            comm = lines.get("Name", "?")
+            arg0 = _proc_cmdline_base(entry)
+            if comm in _DESKTOP_PROTECTED or arg0 in _DESKTOP_PROTECTED:
+                continue
+            rss = int(lines.get("VmRSS", "0").split()[0])
+            stale.append((pid, comm, rss))
+        except (OSError, IndexError, ValueError, KeyError):
+            continue
+    return stale
+
+
+def _kill_pids(pids):
+    """SIGTERM with fast poll, then SIGKILL stragglers. Returns count signaled."""
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            alive.append(pid)
+        except OSError:
+            pass
+    if not alive:
+        return 0
+    signaled = len(alive)
+    deadline = time.monotonic() + 1.2
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.1)
+        still = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                still.append(pid)
+            except OSError:
+                pass
+        alive = still
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return signaled
+
+
+def _sudo_write(path, value):
+    """Write a sysctl/proc value as root. Returns True on success."""
+    cmd = ["tee", path] if os.geteuid() == 0 else ["sudo", "-n", "tee", path]
+    try:
+        r = subprocess.run(
+            cmd, input=str(value), text=True, capture_output=True, timeout=10
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return False
+    return r.returncode == 0
+
+
+def _find_heavy_user_procs():
+    """Return [(pid, comm, rss_kb)] for heavy user apps (never desktop/ancestors)."""
+    uid = os.getuid()
+    ancestors = _ancestor_pids()
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in ancestors:
+            continue
+        try:
+            status = (entry / "status").read_text()
+            lines = {l.split(":")[0]: l.split(":", 1)[1].strip()
+                     for l in status.split("\n") if ":" in l}
+            if int(lines.get("Uid", "").split()[0]) != uid:
+                continue
+            comm = lines.get("Name", "?")
+            arg0 = _proc_cmdline_base(entry)
+            if comm in _DESKTOP_PROTECTED or arg0 in _DESKTOP_PROTECTED:
+                continue
+            name_l = comm.lower()
+            arg0_l = arg0.lower()
+            if not any(h in name_l or h in arg0_l for h in _HEAVY_COMM):
+                continue
+            rss = int(lines.get("VmRSS", "0").split()[0])
+            found.append((pid, comm, rss))
+        except (OSError, IndexError, ValueError, KeyError):
+            continue
+    found.sort(key=lambda x: -x[2])
+    return found
+
+
+# ─────────────────────────────────────────────────────────
+#  CLEANUP FUNCTIONS
+# ─────────────────────────────────────────────────────────
+
+def clean_pacman(dry_run):
+    """Remove corrupted/partial pacman downloads (skips if package manager is active)."""
+    pkg_dir = Path("/var/cache/pacman/pkg")
+    if not pkg_dir.is_dir():
+        return _clean()
+    active = _running_pkg_manager()
+    if active:
+        return _skipped(f"{active} is running")
+    try:
+        files = list(pkg_dir.glob("download-*")) + list(pkg_dir.glob("*.part"))
+    except PermissionError:
+        files = []
+    if not files:
+        return _clean()
+    count = len(files)
+    est_kb = sum(_dir_size_kb(f) for f in files)
+    noun = _plural(count, "partial download")
+    if dry_run:
+        suffix = f" ({human_kb(est_kb)})" if est_kb > 0 else " (empty leftover)"
+        return _scanned(f"would remove {noun}{suffix}", est_kb)
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["rm", "-rf"] + [str(f) for f in files])
+    remaining = sum(1 for f in files if f.exists())
+    removed = count - remaining
+    if removed <= 0:
+        return _clean("could not remove")
+    return _freed(est_kb, f"removed {_plural(removed, 'partial download')}") if est_kb > 0 else _result("freed", f"removed {_plural(removed, 'empty download dir')}")
+
+
+def clean_orphans(dry_run):
+    """Remove orphaned packages (unneeded dependencies)."""
+    r = _run(["pacman", "-Qdtq"])
+    orphans = r.stdout.strip().split("\n") if r.returncode == 0 and r.stdout.strip() else []
+    if not orphans:
+        return _clean("no orphans found")
+    if _running_pkg_manager():
+        return _skipped("package manager busy")
+    preview = ", ".join(orphans[:3]) + (f" +{len(orphans) - 3}" if len(orphans) > 3 else "")
+    if dry_run:
+        return _scanned(f"would remove {_plural(len(orphans), 'orphan')}: {preview}")
+    if not _has_sudo():
+        return _skipped("need root")
+    res = _sudo_cmd(["pacman", "-Rns", "--noconfirm"] + orphans, timeout=180)
+    if res.returncode != 0:
+        return _clean("failed or dependency conflict")
+    return _result("freed", f"removed {_plural(len(orphans), 'orphan')} ({preview})")
+
+
+def clean_deep_orphans(dry_run):
+    """Remove deep orphans including optional deps."""
+    r = _run(["pacman", "-Qdttq"])
+    orphans = r.stdout.strip().split("\n") if r.returncode == 0 and r.stdout.strip() else []
+    if not orphans:
+        return _clean("no deep orphans")
+    if _running_pkg_manager():
+        return _skipped("package manager busy")
+    preview = ", ".join(orphans[:3]) + (f" +{len(orphans) - 3}" if len(orphans) > 3 else "")
+    if dry_run:
+        return _scanned(f"would remove {_plural(len(orphans), 'deep orphan')}: {preview}")
+    if not _has_sudo():
+        return _skipped("need root")
+    res = _sudo_cmd(["pacman", "-Rns", "--noconfirm"] + orphans, timeout=180)
+    if res.returncode != 0:
+        return _clean("failed or dependency conflict")
+    return _result("freed", f"removed {_plural(len(orphans), 'deep orphan')}")
+
+
+def clean_cache(dry_run):
+    """Clean pacman (keep 1 version), yay/paru AUR build dirs, and Shelly AUR builds."""
+    if _running_pkg_manager():
+        return _skipped("package manager busy")
+    pkg_dir = Path("/var/cache/pacman/pkg")
+    yay_dir = Path.home() / ".cache" / "yay"
+    paru_dir = Path.home() / ".cache" / "paru"
+    shelly_dir = Path.home() / ".cache" / "Shelly"
+
+    yay_keep = {"vcs.json", "completion.cache"}
+    shelly_keep = {"db", "archNewsFeed"}
+
+    yay_targets = ([d for d in yay_dir.iterdir() if d.name not in yay_keep]
+                   if yay_dir.is_dir() else [])
+    shelly_targets = ([d for d in shelly_dir.iterdir() if d.name not in shelly_keep]
+                      if shelly_dir.is_dir() else [])
+    paru_kb = _dir_size_kb(paru_dir) if paru_dir.is_dir() else 0
+    yay_kb = sum(_dir_size_kb(d) for d in yay_targets)
+    shelly_kb = sum(_dir_size_kb(d) for d in shelly_targets)
+
+    pac_kb = 0
+    if _has("paccache"):
+        _, k1 = _parse_paccache_dry_kb(_run(["paccache", "-dk1"], timeout=30).stdout)
+        _, k2 = _parse_paccache_dry_kb(_run(["paccache", "-duk0"], timeout=30).stdout)
+        pac_kb = k1 + k2
+    elif pkg_dir.is_dir():
+        pac_kb = _dir_size_kb(pkg_dir)
+
+    est_kb = pac_kb + yay_kb + paru_kb + shelly_kb
+    if est_kb == 0:
+        return _clean("package caches already lean")
+
+    if dry_run:
+        parts = []
+        if pac_kb:
+            parts.append(f"pacman {human_kb(pac_kb)}")
+        if yay_kb:
+            parts.append(f"yay {human_kb(yay_kb)}")
+        if shelly_kb:
+            parts.append(f"Shelly {human_kb(shelly_kb)}")
+        if paru_kb:
+            parts.append(f"paru {human_kb(paru_kb)}")
+        return _scanned(f"would free ~{human_kb(est_kb)} ({', '.join(parts)})", est_kb)
+
+    freed = 0
+    if pac_kb > 0 and _has_sudo():
+        if _has("paccache"):
+            _sudo_cmd(["paccache", "-rk1"], timeout=120)
+            _sudo_cmd(["paccache", "-ruk0"], timeout=120)
+        else:
+            _sudo_cmd(["pacman", "-Sc", "--noconfirm"], timeout=120)
+        freed += pac_kb
+
+    if yay_dir.is_dir():
+        _rm_contents(yay_dir, keep_names=yay_keep)
+    if shelly_dir.is_dir():
+        _rm_contents(shelly_dir, keep_names=shelly_keep)
+    if paru_dir.is_dir():
+        _rm_contents(paru_dir)
+
+    after_yay = sum(_dir_size_kb(d) for d in yay_dir.iterdir()
+                    if d.name not in yay_keep) if yay_dir.is_dir() else 0
+    after_shelly = sum(_dir_size_kb(d) for d in shelly_dir.iterdir()
+                       if d.name not in shelly_keep) if shelly_dir.is_dir() else 0
+    after_paru = _dir_size_kb(paru_dir) if paru_dir.is_dir() else 0
+    freed += max(0, (yay_kb + shelly_kb + paru_kb) - (after_yay + after_shelly + after_paru))
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_mise_cache(dry_run):
+    """Clean mise download/metadata cache (keeps all installed tools)."""
+    if not _has("mise"):
+        return _skipped()
+    mise_cache = Path.home() / ".cache" / "mise"
+    r = _run(["mise", "cache", "path"], timeout=10)
+    if r.returncode == 0 and r.stdout.strip():
+        mise_cache = Path(r.stdout.strip())
+    if not mise_cache.is_dir():
+        return _clean("no mise cache")
+    before = _dir_size_kb(mise_cache)
+    if before < 64:
+        return _clean("mise cache already clean")
+    if dry_run:
+        return _scanned(f"would clear mise cache ({human_kb(before)})", before)
+    _run(["mise", "cache", "clear"], timeout=60)
+    after = _dir_size_kb(mise_cache) if mise_cache.is_dir() else 0
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_desktop_cache(dry_run):
+    """Clean regenerable desktop, wallpaper transition, Aether, and Bazaar caches.
+
+    Preserves recent (<30d) wallpaper picker thumbnails so `omarchy-theme-bg-cache`
+    does not burn CPU regenerating them on the next wallpaper rotation.
+    """
+    home = Path.home()
+    cache = home / ".cache"
+    targets = [
+        ("Wallpaper transitions", cache / "omarchy" / "background-transitions"),
+        ("Theme cache",           cache / "omarchy" / "theme-selector"),
+        ("Custom theme previews", cache / "m-theme-selector"),
+        ("Unlock cache",          cache / "omarchy" / "unlock-selector"),
+        ("OWE cache",             cache / "owe"),
+        ("Aether build",          cache / "aether-build"),
+        ("Aether WebKit",         cache / "aether" / "WebKitCache"),
+        ("Aether thumbnails",     cache / "aether" / "thumbnails"),
+        ("Aether blur",           cache / "aether" / "blur"),
+        ("Aether CacheStorage",   cache / "aether" / "CacheStorage"),
+        ("Bazaar store cache",    cache / "io.github.kolunmi.Bazaar"),
+    ]
+    existing = []
+    before = 0
+    for label, d in targets:
+        if d.is_dir():
+            s = _dir_size_kb(d)
+            if s > 0:
+                before += s
+                existing.append((label, d, s))
+
+    # Only prune stale (>30d unaccessed) wallpaper selector thumbnails
+    img_sel = cache / "omarchy" / "image-selector"
+    stale_thumbs = _find(str(img_sel), "-type", "f", "-atime", "+30") if img_sel.is_dir() else []
+    stale_thumbs_kb = sum((os.path.getsize(f) if os.path.exists(f) else 0) for f in stale_thumbs) // 1024
+    if stale_thumbs_kb > 0:
+        before += stale_thumbs_kb
+
+    if not existing and not stale_thumbs:
+        return _clean("no desktop/app caches")
+    if dry_run:
+        items = [(lbl, s) for lbl, _, s in existing]
+        if stale_thumbs_kb > 0:
+            items.append(("Stale thumbs", stale_thumbs_kb))
+        top = ", ".join(f"{lbl} {human_kb(s)}" for lbl, s in sorted(items, key=lambda x: -x[1])[:3])
+        return _scanned(f"would clear {human_kb(before)} ({top})", before)
+
+    for _, d, _ in existing:
+        if d.name == "aether-build":
+            _rmtree_force(d)
+        else:
+            _rm_contents(d)
+    for f in stale_thumbs:
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    after = sum(_dir_size_kb(d) for _, d, _ in existing if d.is_dir())
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_app_cache(dry_run):
+    """Clean Electron & desktop app caches (VS Code, Claude, Cursor, Obsidian, Discord, etc.).
+
+    Cleans HTTP Cache, V8 Code Cache, CachedData, and unpacked VSIX installer archives
+    while keeping logins, cookies, Local Storage, IndexedDB, settings, and extensions intact.
+    """
+    cfg = Path.home() / ".config"
+    electron_apps = [
+        ("VS Code",   cfg / "Code"),
+        ("Code OSS",  cfg / "Code - OSS"),
+        ("VSCodium",  cfg / "VSCodium"),
+        ("Cursor",    cfg / "Cursor"),
+        ("Claude",    cfg / "Claude"),
+        ("Obsidian",  cfg / "obsidian"),
+        ("Discord",   cfg / "discord"),
+        ("Slack",     cfg / "Slack"),
+        ("Spotify",   Path.home() / ".cache" / "spotify"),
+    ]
+    safe_subdirs = (
+        "Cache",
+        "Code Cache",
+        "CachedData",
+        "CachedExtensionVSIXs",
+        "CachedProfilesData",
+    )
+
+    by_app = {}
+    targets = []
+    for app_name, root in electron_apps:
+        if not root.is_dir():
+            continue
+        if root.parent == Path.home() / ".cache":
+            s = _dir_size_kb(root)
+            if s > 0:
+                targets.append(root)
+                by_app[app_name] = by_app.get(app_name, 0) + s
+            continue
+        for sub in safe_subdirs:
+            d = root / sub
+            if d.is_dir():
+                s = _dir_size_kb(d)
+                if s > 0:
+                    targets.append(d)
+                    by_app[app_name] = by_app.get(app_name, 0) + s
+        # Old app logs (>7 days)
+        logs_dir = root / "logs"
+        if logs_dir.is_dir():
+            old_logs = _find(str(logs_dir), "-mindepth", "1", "-mtime", "+7")
+            if old_logs:
+                lsz = sum(_dir_size_kb(p) for p in old_logs if Path(p).exists())
+                if lsz > 0:
+                    by_app[app_name] = by_app.get(app_name, 0) + lsz
+                    targets.extend(Path(p) for p in old_logs)
+
+    before = sum(by_app.values())
+    if before == 0:
+        return _clean("no app caches")
+    if dry_run:
+        top = ", ".join(f"{k} {human_kb(v)}" for k, v in sorted(by_app.items(), key=lambda x: -x[1])[:3])
+        return _scanned(f"would clear {human_kb(before)} ({top})", before)
+
+    for t in targets:
+        try:
+            if t.is_dir() and t.name in safe_subdirs or t.parent == Path.home() / ".cache":
+                _rm_contents(t)
+            elif t.is_dir():
+                _rmtree_force(t)
+            elif t.exists():
+                t.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    after = sum(_dir_size_kb(t) for t in targets if t.is_dir())
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_journal(dry_run):
+    """Vacuum systemd journal to 50MB."""
+    journal_dir = Path("/var/log/journal")
+    before = _dir_size_kb(journal_dir) if journal_dir.exists() else 0
+    target_kb = 50 * 1024
+    if before <= target_kb + 2048:
+        return _clean(f"journal already compact ({human_kb(before)})")
+    est = max(0, before - target_kb)
+    if dry_run:
+        return _scanned(f"would vacuum ~{human_kb(est)} ({human_kb(before)} → 50 MB)", est)
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["journalctl", "--vacuum-size=50M"], timeout=30)
+    after = _dir_size_kb(journal_dir) if journal_dir.exists() else 0
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_flatpak(dry_run):
+    """Remove unused Flatpak runtimes."""
+    if not _has("flatpak"):
+        return _skipped()
+    r = _run(["flatpak", "list", "--unused"])
+    if not r.stdout.strip():
+        return _clean("no unused runtimes")
+    count = len(r.stdout.strip().split("\n"))
+    if dry_run:
+        return _scanned(f"would remove {_plural(count, 'unused runtime')}")
+    _run(["flatpak", "uninstall", "--unused", "--delete-data", "-y"], timeout=180)
+    return _result("freed", f"removed {_plural(count, 'runtime')}")
+
+
+def clean_flatpak_data(dry_run):
+    """Remove orphaned Flatpak app data from ~/.var/app."""
+    if not _has("flatpak"):
+        return _skipped()
+    data_root = Path.home() / ".var" / "app"
+    if not data_root.is_dir():
+        return _clean("no app data dir")
+    r = _run(["flatpak", "list", "--app", "--columns=application"])
+    if r.returncode != 0:
+        return _clean("could not query flatpak apps")
+    installed = {line.strip() for line in r.stdout.splitlines()
+                 if line.strip() and line.strip() != "Application ID"}
+    orphans = [d for d in data_root.iterdir() if d.is_dir() and d.name not in installed]
+    if not orphans:
+        return _clean("no orphaned app data")
+    total_kb = sum(_dir_size_kb(d) for d in orphans)
+    if dry_run:
+        return _scanned(f"would remove {_plural(len(orphans), 'orphaned dir')} ({human_kb(total_kb)})", total_kb)
+    for d in orphans:
+        _rmtree_force(d)
+    return _freed(total_kb) if total_kb > 0 else _result("freed", f"removed {_plural(len(orphans), 'dir')}")
+
+
+def clean_flatpak_cache(dry_run):
+    """Clean Flatpak cache/temp directories."""
+    if not _has("flatpak"):
+        return _skipped()
+    home = Path.home()
+    user_dirs = [
+        home / ".cache" / "flatpak",
+        home / ".local" / "share" / "flatpak" / "repo" / "tmp",
+        home / ".local" / "share" / "flatpak" / "repo" / "cache",
+    ]
+    system_dirs = [
+        Path("/var/lib/flatpak/repo/tmp"),
+        Path("/var/lib/flatpak/repo/cache"),
+    ]
+    user_kb = sum(_dir_size_kb(d) for d in user_dirs if d.is_dir())
+    sys_kb = sum(_dir_size_kb(d) for d in system_dirs if d.is_dir()) if (dry_run or _has_sudo()) else 0
+    total_kb = user_kb + sys_kb
+    if total_kb == 0:
+        return _clean("no flatpak cache")
+    if dry_run:
+        return _scanned(f"would clear flatpak cache ({human_kb(total_kb)})", total_kb)
+    for d in user_dirs:
+        if d.is_dir():
+            _rm_contents(d)
+    if _has_sudo():
+        for d in system_dirs:
+            if d.is_dir():
+                _sudo_cmd(["find", str(d), "-mindepth", "1", "-maxdepth", "1",
+                           "-exec", "rm", "-rf", "{}", "+"])
+    after_kb = sum(_dir_size_kb(d) for d in user_dirs if d.is_dir())
+    if _has_sudo():
+        after_kb += sum(_dir_size_kb(d) for d in system_dirs if d.is_dir())
+    freed = max(0, total_kb - after_kb)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_temp_files(dry_run):
+    """Remove old files from /tmp (>3d) and /var/tmp (>7d), skipping systemd/X11 sockets."""
+    can_sudo = _has_sudo()
+    uid_args = [] if can_sudo else ["-user", str(os.getuid())]
+    prune_tmp = [
+        "(", "-path", "/tmp/systemd-private-*",
+        "-o", "-path", "/tmp/.X11-unix*",
+        "-o", "-path", "/tmp/.XIM-unix*",
+        "-o", "-path", "/tmp/.ICE-unix*",
+        "-o", "-path", "/tmp/.font-unix*",
+        "-o", "-path", "/tmp/tmux-*",
+        "-o", "-name", ".X*-lock", ")", "-prune", "-o",
+    ]
+    prune_var = [
+        "(", "-path", "/var/tmp/systemd-private-*", ")", "-prune", "-o",
+    ]
+    tmp_files = _find("/tmp", "-xdev", "-mindepth", "1", *prune_tmp,
+                      *uid_args, "-mtime", "+3", "(", "-type", "f", "-o", "-type", "l", ")", "-print")
+    var_files = _find("/var/tmp", "-xdev", "-mindepth", "1", *prune_var,
+                      *uid_args, "-mtime", "+7", "(", "-type", "f", "-o", "-type", "l", ")", "-print")
+    all_files = tmp_files + var_files
+    total = len(all_files)
+    if total == 0:
+        return _clean("no old temp files")
+    est_kb = sum((os.path.getsize(f) if os.path.exists(f) and not os.path.islink(f) else 0)
+                 for f in all_files) // 1024
+    if dry_run:
+        suffix = f" ({human_kb(est_kb)})" if est_kb > 0 else ""
+        return _scanned(f"would remove {_plural(total, 'old temp file')}{suffix}", est_kb)
+
+    runner = _sudo_cmd if can_sudo else _run
+    removed = 0
+    for f in all_files:
+        try:
+            os.unlink(f)
+            removed += 1
+        except PermissionError:
+            if can_sudo and _sudo_cmd(["rm", "-f", f]).returncode == 0:
+                removed += 1
+        except OSError:
+            pass
+    runner(["find", "/tmp", "-xdev", "-mindepth", "1", "-type", "d", "-empty", "-mtime", "+3",
+            "-not", "-name", ".*-unix", "-delete"], timeout=15)
+    if can_sudo:
+        _sudo_cmd(["find", "/var/tmp", "-xdev", "-mindepth", "1", "-type", "d", "-empty",
+                   "-mtime", "+7", "-delete"], timeout=15)
+    return _freed(est_kb, f"removed {_plural(removed, 'temp file')}") if est_kb > 0 else _result("freed", f"removed {_plural(removed, 'temp file')}")
+
+
+def clean_user_cache(dry_run):
+    """Clean stale files in ~/.cache (>30 days unaccessed), excluding SDKs & dedicated caches."""
+    cache_dir = Path.home() / ".cache"
+    if not cache_dir.is_dir():
+        return _clean("no ~/.cache dir")
+    # Prune subtrees that hold installed SDKs (dfinity/versions!) or are managed
+    # by dedicated cleaners so we never corrupt SDKs or double-count in dry-run.
+    prune_names = (
+        "dfinity", "google-chrome", "chromium", "mozilla", "zen", "BraveSoftware",
+        "vivaldi", "microsoft-edge", "microsoft-edge-dev", "opera", "spotify",
+        "mise", "flatpak", "yay", "paru", "Shelly", "omarchy", "m-theme-selector",
+        "owe", "aether", "aether-build", "io.github.kolunmi.Bazaar",
+        "thumbnails", "fontconfig", "mesa_shader_cache", "mesa_shader_cache_db",
+        "radv_builtin_shaders64", "nvidia", "AMD", "go-build", "pip", "uv",
+        "composer", "yarn", "ms-playwright", "ms-playwright-go", "fish",
+    )
+    prune_expr = []
+    for name in prune_names:
+        if prune_expr:
+            prune_expr.append("-o")
+        prune_expr.extend(["-path", str(cache_dir / name)])
+    raw = _find(
+        str(cache_dir), "-mindepth", "1",
+        "(", *prune_expr, "-o", "-name", "qtshader*", ")", "-prune", "-o",
+        "-type", "f", "-atime", "+30", "-print",
+    )
+    if not raw:
+        return _clean("no stale cache files (>30d)")
+    est_kb = 0
+    for f in raw:
+        try:
+            est_kb += os.path.getsize(f) // 1024
+        except OSError:
+            pass
+    if dry_run:
+        suffix = f" ({human_kb(est_kb)})" if est_kb > 0 else ""
+        return _scanned(f"would remove {_plural(len(raw), 'stale cache file')}{suffix}", est_kb)
+    for f in raw:
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    _run(["find", str(cache_dir), "-mindepth", "1", "-type", "d", "-empty", "-delete"], timeout=20)
+    return _freed(est_kb) if est_kb > 0 else _result("freed", f"removed {_plural(len(raw), 'file')}")
+
+
+def clean_config_backups(dry_run):
+    """Remove leftover config backup files (*.bak, *.bak.*, *~, *.swp) safely."""
+    config_root = Path.home() / ".config"
+    # Only scan clean user config subdirs — never touch browser/Electron LevelDB dirs!
+    scan_dirs = [
+        config_root / name for name in (
+            "hypr", "omarchy", "foot", "alacritty", "ghostty", "kitty",
+            "fish", "nvim", "btop", "lazygit", "starship", "git",
+        )
+        if (config_root / name).is_dir()
+    ]
+    patterns = (
+        "-name", "*.bak", "-o", "-name", "*.bak.*",
+        "-o", "-name", "*~", "-o", "-name", "*.swp",
+    )
+    bak_files = []
+    for d in scan_dirs:
+        bak_files.extend(_find(str(d), "-type", "f", "(", *patterns, ")"))
+    for p in config_root.glob("*.bak*"):
+        if p.is_file():
+            bak_files.append(str(p))
+    for p in Path.home().glob(".*.bak*"):
+        if p.is_file():
+            bak_files.append(str(p))
+    if not bak_files:
+        return _clean("no config backups")
+    est_kb = sum((os.path.getsize(f) if os.path.exists(f) else 0) for f in bak_files) // 1024
+    if dry_run:
+        return _scanned(f"would remove {_plural(len(bak_files), 'config backup')} ({human_kb(est_kb)})", est_kb)
+    removed = 0
+    for f in bak_files:
+        try:
+            os.unlink(f)
+            removed += 1
+        except OSError:
+            pass
+    return _freed(est_kb, f"removed {_plural(removed, 'config backup')}") if est_kb > 0 else _result("freed", f"removed {_plural(removed, 'config backup')}")
+
+
+def clean_clipboard_cache(dry_run):
+    """Clean desktop clipboard image cache."""
+    clip_dir = Path.home() / ".local" / "state" / "omarchy" / "clipboard-images"
+    if not clip_dir.is_dir():
+        return _clean("no clipboard images")
+    before = _dir_size_kb(clip_dir)
+    items = list(clip_dir.iterdir())
+    if not items:
+        return _clean("no clipboard images")
+    if dry_run:
+        return _scanned(f"would clear {_plural(len(items), 'clipboard image')} ({human_kb(before)})", before)
+    _rm_contents(clip_dir)
+    after = _dir_size_kb(clip_dir)
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _result("freed", f"removed {_plural(len(items), 'image')}")
+
+
+def clean_coredumps(dry_run):
+    """Remove systemd coredumps."""
+    dump_dir = Path("/var/lib/systemd/coredump")
+    if not dump_dir.is_dir():
+        return _clean("no coredump dir")
+    try:
+        files = [f for f in dump_dir.iterdir() if f.is_file()]
+    except PermissionError:
+        files = _find(str(dump_dir), "-type", "f")
+    if not files:
+        return _clean("no coredumps")
+    before = _dir_size_kb(dump_dir)
+    count = len(files)
+    if dry_run:
+        return _scanned(f"would remove {_plural(count, 'coredump')} ({human_kb(before)})", before)
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["find", str(dump_dir), "-mindepth", "1", "-delete"], timeout=30)
+    after = _dir_size_kb(dump_dir)
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean(f"removed {_plural(count, 'coredump')}")
+
+
+def clean_thumbnails(dry_run):
+    """Clean freedesktop thumbnail cache."""
+    home = Path.home()
+    dirs = [home / ".cache" / "thumbnails", home / ".thumbnails"]
+    total_kb = sum(_dir_size_kb(d) for d in dirs if d.is_dir())
+    if total_kb == 0:
+        return _clean("no thumbnail cache")
+    if dry_run:
+        return _scanned(f"would clear thumbnails ({human_kb(total_kb)})", total_kb)
+    for d in dirs:
+        if d.is_dir():
+            _rm_contents(d)
+    after_kb = sum(_dir_size_kb(d) for d in dirs if d.is_dir())
+    return _freed(max(0, total_kb - after_kb))
+
+
+def clean_trash(dry_run):
+    """Empty trash bin."""
+    trash = Path.home() / ".local" / "share" / "Trash"
+    files_dir = trash / "files"
+    if not files_dir.is_dir():
+        return _clean("trash is empty")
+    try:
+        items = list(files_dir.iterdir())
+    except PermissionError:
+        items = []
+    if not items:
+        return _clean("trash is empty")
+    before = _dir_size_kb(trash)
+    count = len(items)
+    if dry_run:
+        return _scanned(f"would empty trash ({_plural(count, 'item')}, {human_kb(before)})", before)
+    _rm_contents(files_dir)
+    _rm_contents(trash / "info")
+    _rm_contents(trash / "expunged")
+    after = _dir_size_kb(trash)
+    return _freed(max(0, before - after))
+
+
+def clean_broken_symlinks(dry_run):
+    """Find and remove broken symlinks in home (pruning heavy dev/backup/runtime trees)."""
+    home = str(Path.home())
+    all_broken = _find(
+        home, "-xdev", "-maxdepth", "4",
+        "(",
+        "-name", ".git", "-o", "-name", "node_modules", "-o",
+        "-name", ".venv", "-o", "-name", "venv", "-o",
+        "-name", ".cargo", "-o", "-name", ".rustup", "-o",
+        "-path", f"{home}/.cache", "-o",
+        "-path", f"{home}/.local/share/Trash", "-o",
+        "-path", f"{home}/.local/share/m-backups", "-o",
+        "-path", f"{home}/.local/share/mise", "-o",
+        "-path", f"{home}/.local/share/containers", "-o",
+        "-path", f"{home}/.local/state/omarchy", "-o",
+        "-path", f"{home}/.gemini", "-o",
+        "-path", f"{home}/.claude", "-o",
+        "-path", f"{home}/.grok", "-o",
+        "-path", f"{home}/.steam",
+        ")", "-prune", "-o",
+        "-xtype", "l", "-print",
+    )
+    exclude = (
+        "SingletonLock", "SingletonCookie", "SingletonSocket",
+        "RunningChromeVersion", ".config/pulse/", "/run/", "/proc/",
+    )
+    broken = [f for f in all_broken if not any(e in f for e in exclude)]
+    if not broken:
+        return _clean("no broken symlinks")
+    count = len(broken)
+    if dry_run:
+        return _scanned(f"would remove {_plural(count, 'broken symlink')}")
+    removed = 0
+    for link in broken:
+        try:
+            os.unlink(link)
+            removed += 1
+        except OSError:
+            pass
+    return _result("freed", f"removed {_plural(removed, 'broken symlink')}")
+
+
+def clean_crash_reports(dry_run):
+    """Clean Electron/Chromium crash reports and stray user core files."""
+    home = str(Path.home())
+    prune = (
+        "(", "-name", ".git", "-o", "-name", "node_modules",
+        "-o", "-name", ".venv", "-o", "-name", "venv",
+        "-o", "-path", f"{home}/.local/share/Trash",
+        "-o", "-path", f"{home}/.local/share/m-backups", ")", "-prune", "-o",
+    )
+    crash_dirs = _find(f"{home}/.config", "-maxdepth", "4", "-name", "Crash Reports", "-type", "d")
+    crash_files = _find(home, "-xdev", "-maxdepth", "3", *prune,
+                        "(", "-name", "*.dmp", "-o", "-name", "core.[0-9]*", ")", "-type", "f", "-print")
+    if not crash_dirs and not crash_files:
+        return _clean("no crash reports")
+    total_kb = sum(_dir_size_kb(d) for d in crash_dirs) + sum(
+        (os.path.getsize(f) if os.path.exists(f) else 0) for f in crash_files
+    ) // 1024
+    if total_kb == 0 and not crash_files:
+        has_any = any(any(Path(d).iterdir()) for d in crash_dirs if Path(d).is_dir())
+        if not has_any:
+            return _clean("no crash reports")
+    if dry_run:
+        return _scanned(f"would remove crash data ({human_kb(total_kb)})", total_kb)
+    for d in crash_dirs:
+        _rm_contents(d)
+    for f in crash_files:
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    after_kb = sum(_dir_size_kb(d) for d in crash_dirs)
+    freed = max(0, total_kb - after_kb)
+    return _freed(freed) if freed > 0 else _result("freed", "removed crash data")
+
+
+def clean_mesa_shader(dry_run):
+    """Clean Intel Mesa & Qt GPU shader caches (opt-in: shaders recompile on next draw)."""
+    home = Path.home()
+    dirs = [
+        home / ".cache" / "mesa_shader_cache",
+        home / ".cache" / "mesa_shader_cache_db",
+        home / ".cache" / "radv_builtin_shaders64",
+        home / ".nv",
+        home / ".cache" / "nvidia",
+        home / ".cache" / "AMD",
+    ]
+    cache_dir = home / ".cache"
+    if cache_dir.is_dir():
+        dirs.extend(f for f in cache_dir.iterdir()
+                    if f.name.startswith("qtshader") and f.is_dir())
+    existing = [d for d in dirs if d.is_dir()]
+    before = sum(_dir_size_kb(d) for d in existing)
+    if before == 0:
+        return _clean("no shader cache")
+    if dry_run:
+        return _scanned(f"would clear shader cache ({human_kb(before)})", before)
+    for d in existing:
+        _rm_contents(d)
+    after = sum(_dir_size_kb(d) for d in existing if d.is_dir())
+    return _freed(max(0, before - after))
+
+
+def clean_dev_caches(dry_run):
+    """Clean developer tool caches (Go build/mod, Cargo, npm, pip, uv, Gradle, etc.)."""
+    home = Path.home()
+
+    go_mod = home / "go" / "pkg" / "mod"
+    go_build = home / ".cache" / "go-build"
+    if _has("go"):
+        r = _run(["go", "env", "GOMODCACHE"], timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            go_mod = Path(r.stdout.strip())
+        r2 = _run(["go", "env", "GOCACHE"], timeout=10)
+        if r2.returncode == 0 and r2.stdout.strip():
+            go_build = Path(r2.stdout.strip())
+
+    uv_cache = home / ".cache" / "uv"
+    if _has("uv"):
+        r = _run(["uv", "cache", "dir"], timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            uv_cache = Path(r.stdout.strip())
+
+    dirs = [
+        ("Go build",       go_build),
+        ("Go modules",     go_mod),
+        ("Cargo registry", home / ".cargo" / "registry" / "cache"),
+        ("Cargo src",      home / ".cargo" / "registry" / "src"),
+        ("npm cache",      home / ".npm" / "_cacache"),
+        ("npm logs",       home / ".npm" / "_logs"),
+        ("pip",            home / ".cache" / "pip"),
+        ("uv",             uv_cache),
+        ("Gradle",         home / ".gradle" / "caches"),
+        ("Maven",          home / ".m2" / "repository"),
+        ("Composer",       home / ".cache" / "composer"),
+        ("Yarn",           home / ".cache" / "yarn"),
+        ("Yarn v2+",       home / ".yarn" / "cache"),
+        ("pnpm",           home / ".local" / "share" / "pnpm" / "store"),
+        ("Playwright",     home / ".cache" / "ms-playwright"),
+        ("Playwright Go",  home / ".cache" / "ms-playwright-go"),
+        ("Node CLI cache", home / ".cache" / "claude-cli-nodejs"),
+        ("Bin pycache",    home / ".local" / "bin" / "__pycache__"),
+    ]
+
+    before = 0
+    found = []
+    for label, d in dirs:
+        if d.is_dir():
+            s = _dir_size_kb(d)
+            if s > 0:
+                before += s
+                found.append((label, d, s))
+    if not found:
+        return _clean("no dev caches")
+    if dry_run:
+        top = ", ".join(f"{lbl} {human_kb(s)}" for lbl, _, s in
+                        sorted(found, key=lambda x: -x[2])[:3])
+        return _scanned(f"would clean {human_kb(before)} ({top})", before)
+
+    found_labels = {lbl for lbl, _, _ in found}
+    if _has("go") and ("Go build" in found_labels or "Go modules" in found_labels):
+        _run(["go", "clean", "-cache", "-modcache"], timeout=60)
+    if _has("npm") and "npm cache" in found_labels:
+        _run(["npm", "cache", "clean", "--force"], timeout=30)
+    if (_has("pip") or _has("pip3")) and "pip" in found_labels:
+        _run(["pip" if _has("pip") else "pip3", "cache", "purge"], timeout=30)
+    if _has("uv") and "uv" in found_labels:
+        _run(["uv", "cache", "clean"], timeout=30)
+    if _has("composer") and "Composer" in found_labels:
+        _run(["composer", "clear-cache"], timeout=30)
+
+    for _, d, _ in found:
+        if d.is_dir():
+            _rm_contents(d)
+
+    after = sum(_dir_size_kb(d) for _, d, _ in found if d.is_dir())
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_old_logs(dry_run):
+    """Remove rotated/old log files in /var/log."""
+    patterns = ["-name", "*.old", "-o", "-name", "*.gz", "-o", "-name", "*.xz",
+                "-o", "-name", "*.bz2", "-o", "-name", "*.[0-9]", "-o", "-name", "*.[0-9].gz"]
+    files = _find("/var/log", "-type", "f", "(", *patterns, ")")
+    if not files:
+        return _clean("no old logs")
+    count = len(files)
+    est_kb = sum((os.path.getsize(f) if os.path.exists(f) else 0) for f in files) // 1024
+    if dry_run:
+        suffix = f" ({human_kb(est_kb)})" if est_kb > 0 else ""
+        return _scanned(f"would remove {_plural(count, 'old log file')}{suffix}", est_kb)
+    if not _has_sudo():
+        return _skipped("need root")
+    before = _dir_size_kb("/var/log")
+    _sudo_cmd(["find", "/var/log", "-type", "f", "(", *patterns, ")", "-delete"], timeout=30)
+    after = _dir_size_kb("/var/log")
+    freed = max(est_kb, before - after)
+    return _freed(freed) if freed > 0 else _result("freed", f"removed {_plural(count, 'log')}")
+
+
+def clean_systemd_failed(dry_run):
+    """Reset failed system and user systemd units."""
+    r_sys = _run(["systemctl", "--failed", "--plain", "--no-legend"])
+    r_usr = _run(["systemctl", "--user", "--failed", "--plain", "--no-legend"])
+    sys_cnt = len(r_sys.stdout.strip().splitlines()) if r_sys.stdout.strip() else 0
+    usr_cnt = len(r_usr.stdout.strip().splitlines()) if r_usr.stdout.strip() else 0
+    total = sys_cnt + usr_cnt
+    if total == 0:
+        return _clean("no failed units")
+    if dry_run:
+        return _scanned(f"would reset {_plural(total, 'failed unit')} ({sys_cnt} sys, {usr_cnt} user)")
+    if sys_cnt and _has_sudo():
+        _sudo_cmd(["systemctl", "reset-failed"])
+    if usr_cnt:
+        _run(["systemctl", "--user", "reset-failed"])
+    return _result("freed", f"reset {_plural(total, 'failed unit')}")
+
+
+def clean_service_leftovers(dry_run):
+    """Clean genuinely broken systemd unit symlinks (system and user)."""
+    sys_broken = []
+    for d in ("/etc/systemd/system", "/etc/systemd/user"):
+        if Path(d).exists():
+            sys_broken.extend(_find(d, "-xtype", "l"))
+    user_sd = Path.home() / ".config" / "systemd" / "user"
+    user_broken = _find(str(user_sd), "-xtype", "l") if user_sd.exists() else []
+
+    total = len(sys_broken) + len(user_broken)
+    if total == 0:
+        return _clean("no broken systemd links")
+    if dry_run:
+        return _scanned(f"would clean {_plural(total, 'broken systemd symlink')}")
+    if sys_broken and _has_sudo():
+        for link in sys_broken:
+            _sudo_cmd(["rm", "-f", link])
+        _sudo_cmd(["systemctl", "daemon-reload"])
+    for link in user_broken:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
+    if user_broken:
+        _run(["systemctl", "--user", "daemon-reload"])
+    return _result("freed", f"cleaned {_plural(total, 'broken systemd link')}")
+
+
+def clean_browser_cache(dry_run):
+    """Clean browser disk caches (keeps logins, cookies, history, and tabs)."""
+    home = Path.home()
+    cache = home / ".cache"
+    browsers = [
+        ("Chrome",   [cache / "google-chrome"]),
+        ("Chromium", [cache / "chromium"]),
+        ("Firefox",  [cache / "mozilla" / "firefox"]),
+        ("Zen",      [cache / "zen"]),
+        ("Brave",    [cache / "BraveSoftware"]),
+        ("Vivaldi",  [cache / "vivaldi"]),
+        ("Edge",     [cache / "microsoft-edge", cache / "microsoft-edge-dev"]),
+        ("Opera",    [cache / "opera"]),
+    ]
+    before = 0
+    found_dirs = []
+    found_summary = []
+    for name, dirs in browsers:
+        app_kb = 0
+        for d in dirs:
+            if d.is_dir():
+                s = _dir_size_kb(d)
+                if s > 0:
+                    app_kb += s
+                    found_dirs.append(d)
+        if app_kb > 0:
+            before += app_kb
+            found_summary.append((name, app_kb))
+    if not found_dirs:
+        return _clean("no browser cache")
+    if dry_run:
+        detail = ", ".join(f"{n} {human_kb(s)}" for n, s in sorted(found_summary, key=lambda x: -x[1]))
+        return _scanned(f"would clear {human_kb(before)} ({detail})", before)
+    for d in found_dirs:
+        _rm_contents(d)
+    after = sum(_dir_size_kb(d) for d in found_dirs if d.is_dir())
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_gpu_cache(dry_run):
+    """Clean Chromium/Electron GPU, WebGPU Dawn, and Graphite shader caches in ~/.config."""
+    config_dir = Path.home() / ".config"
+    if not config_dir.is_dir():
+        return _clean("no GPU cache dirs")
+    gpu_dirs = _find(
+        str(config_dir), "-maxdepth", "4", "-type", "d",
+        "(",
+        "-name", "GPUCache",
+        "-o", "-name", "GrShaderCache",
+        "-o", "-name", "ShaderCache",
+        "-o", "-name", "DawnWebGPUCache",
+        "-o", "-name", "DawnGraphiteCache",
+        "-o", "-name", "DawnCache",
+        "-o", "-name", "GPUPersistentCache",
+        ")",
+    )
+    if not gpu_dirs:
+        return _clean("no GPU cache dirs")
+    before = sum(_dir_size_kb(d) for d in gpu_dirs)
+    if before == 0:
+        return _clean("GPU cache empty")
+    if dry_run:
+        return _scanned(f"would clear {_plural(len(gpu_dirs), 'GPU cache dir')} ({human_kb(before)})", before)
+    for d in gpu_dirs:
+        _rm_contents(d)
+    after = sum(_dir_size_kb(d) for d in gpu_dirs if Path(d).is_dir())
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_font_cache(dry_run):
+    """Clean fontconfig cache and rebuild (opt-in troubleshooting repair)."""
+    fc_dir = Path.home() / ".cache" / "fontconfig"
+    if not fc_dir.is_dir():
+        return _clean("no font cache")
+    before = _dir_size_kb(fc_dir)
+    if before < 1:
+        return _clean("font cache empty")
+    if dry_run:
+        return _scanned(f"would rebuild font cache ({human_kb(before)})", 0)
+    _rm_contents(fc_dir)
+    if _has("fc-cache"):
+        _run(["fc-cache", "-f"], timeout=30)
+    return _result("clean", "rebuilt font cache")
+
+
+def clean_recent_files(dry_run):
+    """Clean GTK recent files list."""
+    home = Path.home()
+    files = [
+        home / ".local" / "share" / "recently-used.xbel",
+        home / ".local" / "share" / "recently-used.xbel.bak",
+    ]
+    total = 0
+    found = []
+    for f in files:
+        if f.is_file():
+            try:
+                sz = f.stat().st_size
+                if sz > 0:
+                    total += sz
+                    found.append(f)
+            except OSError:
+                pass
+    if not found:
+        return _clean("no recent files list")
+    total_kb = max(1, total // 1024) if total > 0 else 0
+    if dry_run:
+        return _scanned(f"would clear recent files list ({human(total)})", total_kb)
+    for f in found:
+        try:
+            f.write_text("")
+        except OSError:
+            pass
+    return _freed(total_kb, "cleared recent files")
+
+
+def clean_snapper(dry_run):
+    """Run Snapper policy-based cleanup (respects configured snapshot limits)."""
+    if not _has("snapper"):
+        return _skipped()
+    r = _run(["snapper", "--csvout", "list-configs"], timeout=15)
+    if r.returncode != 0 and _has_sudo():
+        r = _sudo_cmd(["snapper", "--csvout", "list-configs"], timeout=15)
+    configs = [line.split(",")[0].strip() for line in r.stdout.splitlines()[1:] if line.strip()]
+    if not configs:
+        return _skipped("no snapper configs")
+    if dry_run:
+        counts = []
+        for cfg in configs:
+            rl = _sudo_cmd(["snapper", "-c", cfg, "--csvout", "list"], timeout=15) if _has_sudo() else None
+            if rl and rl.returncode == 0:
+                snaps = max(0, len(rl.stdout.strip().splitlines()) - 2)
+                counts.append(f"{cfg}:{snaps}")
+            else:
+                counts.append(cfg)
+        return _scanned(f"would run snapper cleanup ({', '.join(counts)})")
+    if not _has_sudo():
+        return _skipped("need root")
+    before_free = disk_info()["free"]
+    for cfg in configs:
+        _sudo_cmd(["snapper", "-c", cfg, "cleanup", "number"], timeout=60)
+        _sudo_cmd(["snapper", "-c", cfg, "cleanup", "timeline"], timeout=60)
+    if _has("btrfs"):
+        _sudo_cmd(["btrfs", "filesystem", "sync", "/"], timeout=30)
+    after_free = disk_info()["free"]
+    freed_kb = max(0, (after_free - before_free) // 1024)
+    if freed_kb > 0:
+        return _freed(freed_kb, f"cleaned snapper ({', '.join(configs)}), freed {human_kb(freed_kb)}")
+    return _clean(f"snapshots within policy ({', '.join(configs)})")
+
+
+def clean_btrfs_trim(dry_run):
+    """Run fstrim on mounted SSD filesystems."""
+    if not _has("fstrim"):
+        return _skipped()
+    if dry_run:
+        return _scanned("would run fstrim -av on mounted filesystems")
+    if not _has_sudo():
+        return _skipped("need root")
+    r = _sudo_cmd(["fstrim", "-av"], timeout=120)
+    if r.returncode != 0:
+        return _clean("fstrim failed or unsupported")
+    lines = [l.strip() for l in r.stdout.splitlines() if ":" in l]
+    summary = "; ".join(lines[:2]) if lines else "TRIM complete"
+    return _result("freed", summary)
+
+
+def clean_pacman_db_lock(dry_run):
+    """Remove stale pacman database lock file."""
+    lock = Path("/var/lib/pacman/db.lck")
+    if not lock.exists():
+        return _clean("no stale lock")
+    active = _running_pkg_manager()
+    if active:
+        return _clean(f"{active} is running, lock is valid")
+    if dry_run:
+        return _scanned("would remove stale pacman db.lck")
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["rm", "-f", str(lock)])
+    return _result("freed", "removed stale db.lck")
+
+
+def clean_pacnew(dry_run):
+    """Check for .pacnew/.pacsave files (info only)."""
+    files = _find("/etc", "-name", "*.pacnew", "-o", "-name", "*.pacsave")
+    if not files:
+        return _clean("no pacnew/pacsave files")
+    return _result("clean", f"found {len(files)} (manual review needed)")
+
+
+def clean_foreign_packages(dry_run):
+    """List foreign/AUR packages (info only)."""
+    r = _run(["pacman", "-Qm"])
+    if not r.stdout.strip():
+        return _clean("no foreign packages")
+    pkgs = [l.split()[0] for l in r.stdout.strip().splitlines() if l.strip()]
+    preview = ", ".join(pkgs[:5]) + ("..." if len(pkgs) > 5 else "")
+    return _result("clean", f"{len(pkgs)} foreign: {preview}")
+
+
+def clean_unowned_files(dry_run):
+    """Check for manual binaries in /usr/local/bin (info only)."""
+    local_dir = Path("/usr/local/bin")
+    if not local_dir.is_dir():
+        return _clean("no /usr/local/bin files")
+    files = _find(str(local_dir), "-type", "f")
+    if not files:
+        return _clean("no files in /usr/local/bin")
+    return _result("clean", f"found {_plural(len(files), 'file')} in /usr/local/bin (info)")
+
+
+def clean_locale_purge(dry_run):
+    """Remove unused locale/translation files (keeps en + LANG + system language)."""
+    locale_dir = Path("/usr/share/locale")
+    if not locale_dir.is_dir():
+        return _clean("no locale dir")
+    current_lang = os.environ.get("LANG", "en_US.UTF-8").split(".")[0].split("_")[0]
+    keep = {"en", current_lang, "locale.alias"}
+    lang_file = Path.home() / ".config" / "omarchy" / "language"
+    if lang_file.is_file():
+        try:
+            lang = lang_file.read_text().strip().split("_")[0]
+            if lang:
+                keep.add(lang)
+        except OSError:
+            pass
+    removable = [d for d in locale_dir.iterdir()
+                 if d.is_dir() and not any(d.name.startswith(k) for k in keep)]
+    if not removable:
+        return _clean("no removable locales")
+    before = _dir_size_kb(locale_dir)
+    if dry_run:
+        return _scanned(f"would remove {_plural(len(removable), 'locale dir')} (from {human_kb(before)})")
+    if not _has_sudo():
+        return _skipped("need root")
+    for d in removable:
+        _sudo_cmd(["rm", "-rf", str(d)])
+    after = _dir_size_kb(locale_dir)
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _result("freed", f"removed {_plural(len(removable), 'locale')}")
+
+
+def clean_docker(dry_run):
+    """Prune Docker containers, images, volumes, and build cache."""
+    if not _has("docker"):
+        return _skipped()
+    if _run(["docker", "info"], timeout=8).returncode != 0:
+        return _skipped("daemon not running")
+    c = _run(["docker", "ps", "-a", "--filter", "status=exited", "-q"]).stdout.strip()
+    i = _run(["docker", "images", "--filter", "dangling=true", "-q"]).stdout.strip()
+    v = _run(["docker", "volume", "ls", "--filter", "dangling=true", "-q"]).stdout.strip()
+    total = (len(c.splitlines()) if c else 0) + (len(i.splitlines()) if i else 0) + (len(v.splitlines()) if v else 0)
+    if total == 0:
+        return _clean("nothing to prune")
+    if dry_run:
+        return _scanned(f"would prune {_plural(total, 'docker resource')}")
+    for cmd in (["docker", "container", "prune", "-f"],
+                ["docker", "image", "prune", "-f"],
+                ["docker", "volume", "prune", "-f"],
+                ["docker", "builder", "prune", "-f"]):
+        _run(cmd, timeout=60)
+    return _result("freed", "pruned docker resources")
+
+
+def clean_man_cache(dry_run):
+    """Clean man page cache."""
+    man_dir = Path("/var/cache/man")
+    if not man_dir.is_dir():
+        return _clean("no man cache")
+    before = _dir_size_kb(man_dir)
+    if before < 1:
+        return _clean("man cache empty")
+    if dry_run:
+        return _scanned(f"would clean man cache ({human_kb(before)})", before)
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["find", str(man_dir), "-type", "f", "-name", "*.gz", "-delete"], timeout=30)
+    _sudo_cmd(["find", str(man_dir), "-type", "d", "-empty", "-delete"], timeout=15)
+    after = _dir_size_kb(man_dir)
+    freed = max(0, before - after)
+    return _freed(freed) if freed > 0 else _clean()
+
+
+def clean_tmpfiles(dry_run):
+    """Run systemd-tmpfiles aging rules."""
+    if dry_run:
+        return _scanned("would run systemd-tmpfiles --clean")
+    if not _has_sudo():
+        return _skipped("need root")
+    _sudo_cmd(["systemd-tmpfiles", "--clean"], timeout=30)
+    return _result("clean", "aging rules applied")
+
+
+def clean_stale_procs(dry_run):
+    """Kill stale non-desktop user processes with deleted binaries."""
+    stale = _find_stale_procs()
+    if not stale:
+        return _clean("no stale processes")
+    total_rss = sum(r for _, _, r in stale)
+    if dry_run:
+        return _scanned(f"would terminate {_plural(len(stale), 'stale proc')} ({human_kb(total_rss)} RSS)")
+    n = _kill_pids([p for p, _, _ in stale])
+    return _result("freed", f"terminated {_plural(n, 'stale process')} ({human_kb(total_rss)} RSS)")
+
+
+def clean_session_boost(dry_run):
+    """Reclaim RAM for the current session (drop caches, compact, safe stale procs)."""
+    before = _meminfo_kb()
+    before_avail = before.get("MemAvailable", before.get("MemFree", 0))
+    before_swap = before.get("SwapFree", 0)
+    zram_orig, zram_compr = _zram_used_kb()
+
+    stale = _find_stale_procs()
+    stale_rss = sum(r for _, _, r in stale)
+
+    if dry_run:
+        bits = [f"drop caches + compact RAM (avail {human_kb(before_avail)})"]
+        if zram_orig > 0:
+            bits.append(f"zram {human_kb(zram_orig)}→{human_kb(zram_compr)}")
+        if stale:
+            bits.append(f"kill {_plural(len(stale), 'stale proc')} ({human_kb(stale_rss)} RSS)")
+        return _scanned("; ".join(bits))
+
+    actions = []
+    _run(["sync"], timeout=60)
+
+    if _has_sudo() and _sudo_write("/proc/sys/vm/drop_caches", "3"):
+        actions.append("dropped caches")
+    else:
+        actions.append("caches skipped (need root)")
+
+    if _has_sudo() and _sudo_write("/proc/sys/vm/compact_memory", "1"):
+        actions.append("compacted RAM")
+
+    if stale:
+        n = _kill_pids([p for p, _, _ in stale])
+        if n:
+            actions.append(f"killed {_plural(n, 'stale proc')} ({human_kb(stale_rss)})")
+
+    time.sleep(0.35)
+    after = _meminfo_kb()
+    after_avail = after.get("MemAvailable", after.get("MemFree", 0))
+    after_swap = after.get("SwapFree", 0)
+    gained = max(0, after_avail - before_avail)
+    swap_gained = max(0, after_swap - before_swap)
+
+    detail = f"{'; '.join(actions)}; avail {human_kb(before_avail)} → {human_kb(after_avail)}"
+    if swap_gained:
+        detail += f"; swap free +{human_kb(swap_gained)}"
+
+    if gained > 0:
+        # Report RAM reclaimed in detail without inflating disk `freed_kb` totals.
+        return _result("freed", f"reclaimed ~{human_kb(gained)} RAM ({detail})", 0)
+    return _result("clean", detail)
+
+
+def clean_heavy_apps(dry_run):
+    """Terminate known heavy user apps (browsers, Electron apps) to free RAM.
+
+    Opt-in only — closes real applications while protecting Hyprland/shell
+    and the process tree hosting sclean.
+    """
+    procs = _find_heavy_user_procs()
+    if not procs:
+        return _clean("no heavy apps found")
+    by_name = {}
+    for pid, comm, rss in procs:
+        by_name.setdefault(comm, {"pids": [], "rss": 0})
+        by_name[comm]["pids"].append(pid)
+        by_name[comm]["rss"] += rss
+    total_rss = sum(v["rss"] for v in by_name.values())
+    summary = ", ".join(
+        f"{name}×{len(v['pids'])}"
+        for name, v in sorted(by_name.items(), key=lambda x: -x[1]["rss"])
+    )
+    if dry_run:
+        return _scanned(f"would quit {summary} ({human_kb(total_rss)} RSS)")
+    n = _kill_pids([p for p, _, _ in procs])
+    return _result("freed", f"terminated {n} procs: {summary} ({human_kb(total_rss)} RSS)", 0)
+
+
+# ─────────────────────────────────────────────────────────
+#  CATEGORIES & DISPATCH
+# ─────────────────────────────────────────────────────────
+
+# (id, label, description, opt_in, needs_root)
+CATEGORIES = [
+    ("pacman",            "Pacman Downloads",  "Corrupted/partial package downloads",    False, True),
+    ("orphans",           "Orphan Packages",   "Unneeded package dependencies",          False, True),
+    ("cache",             "Package Cache",     "Pacman (k1) + yay/Shelly AUR builds",    False, True),
+    ("mise-cache",        "Mise Cache",        "Mise downloads/meta (keeps tools)",      False, False),
+    ("desktop-cache",     "Desktop Caches",    "Transitions, Aether, OWE, Bazaar",       False, False),
+    ("app-cache",         "App & Electron",    "VS Code, Claude, Cursor, VSIXs, caches", False, False),
+    ("browser-cache",     "Browser Cache",     "Chrome, Chromium, Brave, Edge, etc.",    False, False),
+    ("gpu-cache",         "GPU & WebGPU",      "Chromium/Electron GPU & Dawn caches",    False, False),
+    ("dev-caches",        "Dev Caches",        "Go, Cargo, npm, pip, uv, Gradle, pnpm",  False, False),
+    ("journal",           "System Journal",    "Vacuum systemd journal to 50 MB",        False, True),
+    ("flatpak",           "Flatpak Runtimes",  "Unused Flatpak runtimes",                False, False),
+    ("flatpak-data",      "Flatpak Data",      "Orphaned ~/.var/app data",               False, False),
+    ("flatpak-cache",     "Flatpak Cache",     "Flatpak temp & repo caches",             False, False),
+    ("temp-files",        "Temp Files",        "Old files in /tmp (>3d) & /var/tmp",     False, False),
+    ("user-cache",        "Stale User Cache",  "Unaccessed ~/.cache files (>30d, safe)", False, False),
+    ("coredumps",         "Core Dumps",        "Systemd coredumps",                      False, True),
+    ("thumbnails",        "Thumbnails",        "Freedesktop thumbnail cache",            False, False),
+    ("trash",             "Trash",             "Trash bin contents",                     False, False),
+    ("broken-symlinks",   "Broken Symlinks",   "Dangling links in home (safe excludes)", False, False),
+    ("crash-reports",     "Crash Reports",     "Electron/Chromium crash dumps",          False, False),
+    ("old-logs",          "Old Logs",          "Rotated logs in /var/log",               False, True),
+    ("systemd-failed",    "Failed Units",      "Reset failed system & user units",       False, False),
+    ("service-leftovers", "Service Leftovers", "Broken systemd unit symlinks",           False, False),
+    ("recent-files",      "Recent Files",      "GTK recently-used.xbel history",         False, False),
+    # ── Opt-in ──
+    ("deep-orphans",      "Deep Orphans",      "Orphans incl. optional dependencies",    True,  True),
+    ("config-backups",    "Config Backups",    "*.bak/*.bak.*/*~ in ~/.config (safe)",   True,  False),
+    ("clipboard-cache",   "Clipboard Images",  "Cached clipboard history images",        True,  False),
+    ("mesa-shader",       "Mesa/Qt Shaders",   "GPU shader caches (recompiles on draw)", True,  False),
+    ("font-cache",        "Font Cache",        "Rebuild fontconfig cache (repair)",      True,  False),
+    ("snapper-cleanup",   "Btrfs Snapshots",   "Snapper policy cleanup + btrfs sync",    True,  True),
+    ("btrfs-trim",        "SSD TRIM",          "Run fstrim -av on mounted SSDs",         True,  True),
+    ("pacman-db-lock",    "Pacman DB Lock",    "Remove stale /var/lib/pacman/db.lck",    True,  True),
+    ("pacnew",            "Pacnew Files",      "Audit .pacnew/.pacsave (info only)",     True,  False),
+    ("foreign-packages",  "Foreign Packages",  "List AUR/manual packages (info only)",   True,  False),
+    ("unowned-files",     "Unowned Files",     "Audit /usr/local/bin files (info only)", True,  False),
+    ("locale-purge",      "Locale Purge",      "Remove unused /usr/share/locale dirs",   True,  True),
+    ("docker",            "Docker Prune",      "Prune exited containers/images/volumes", True,  False),
+    ("man-cache",         "Man Cache",         "Clear /var/cache/man pages",             True,  True),
+    ("tmpfiles-clean",    "Tmpfiles Clean",    "Run systemd-tmpfiles --clean aging",     True,  True),
+    ("stale-procs",       "Stale Processes",   "Kill procs running deleted binaries",    True,  False),
+    ("session-boost",     "Session Boost",     "Drop caches + compact RAM (zram-aware)", True,  True),
+    ("heavy-apps",        "Quit Heavy Apps",   "Close browsers/Electron apps for RAM",   True,  False),
+]
+
+CLEANERS = {
+    "pacman":            clean_pacman,
+    "orphans":           clean_orphans,
+    "deep-orphans":      clean_deep_orphans,
+    "cache":             clean_cache,
+    "mise-cache":        clean_mise_cache,
+    "desktop-cache":     clean_desktop_cache,
+    "app-cache":         clean_app_cache,
+    "journal":           clean_journal,
+    "flatpak":           clean_flatpak,
+    "flatpak-data":      clean_flatpak_data,
+    "flatpak-cache":     clean_flatpak_cache,
+    "temp-files":        clean_temp_files,
+    "user-cache":        clean_user_cache,
+    "config-backups":    clean_config_backups,
+    "clipboard-cache":   clean_clipboard_cache,
+    "coredumps":         clean_coredumps,
+    "thumbnails":        clean_thumbnails,
+    "trash":             clean_trash,
+    "broken-symlinks":   clean_broken_symlinks,
+    "crash-reports":     clean_crash_reports,
+    "mesa-shader":       clean_mesa_shader,
+    "dev-caches":        clean_dev_caches,
+    "old-logs":          clean_old_logs,
+    "systemd-failed":    clean_systemd_failed,
+    "service-leftovers": clean_service_leftovers,
+    "browser-cache":     clean_browser_cache,
+    "gpu-cache":         clean_gpu_cache,
+    "font-cache":        clean_font_cache,
+    "recent-files":      clean_recent_files,
+    "snapper-cleanup":   clean_snapper,
+    "btrfs-trim":        clean_btrfs_trim,
+    "pacman-db-lock":    clean_pacman_db_lock,
+    "pacnew":            clean_pacnew,
+    "foreign-packages":  clean_foreign_packages,
+    "unowned-files":     clean_unowned_files,
+    "locale-purge":      clean_locale_purge,
+    "docker":            clean_docker,
+    "man-cache":         clean_man_cache,
+    "tmpfiles-clean":    clean_tmpfiles,
+    "stale-procs":       clean_stale_procs,
+    "session-boost":     clean_session_boost,
+    "heavy-apps":        clean_heavy_apps,
+}
+
+EXEC_ORDER = [c[0] for c in CATEGORIES]
+CAT_INDEX = {c[0]: i for i, c in enumerate(CATEGORIES)}
+CAT_LABEL = {c[0]: c[1] for c in CATEGORIES}
+CAT_DESC = {c[0]: c[2] for c in CATEGORIES}
+CAT_OPTIN = {c[0]: c[3] for c in CATEGORIES}
+CAT_ROOT = {c[0]: c[4] for c in CATEGORIES}
+OPTIN_START = next(i for i, c in enumerate(CATEGORIES) if c[3])
+
+# ─────────────────────────────────────────────────────────
+#  TUI: ADAPTIVE THEME COLORS
+# ─────────────────────────────────────────────────────────
+
+C_BORDER = 1
+C_TEXT = 2
+C_DIM = 3
+C_HIGHLIGHT = 4
+C_GREEN = 5
+C_RED = 6
+C_YELLOW = 7
+C_BLUE = 8
+C_ACCENT = 9
+
+_HAS_BRIGHT_BLACK = False
+
+
+def init_colors():
+    """Map pairs onto standard 16-color ANSI slots so terminal themes (OKLCH) shine."""
+    global _HAS_BRIGHT_BLACK
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+
+    _HAS_BRIGHT_BLACK = getattr(curses, "COLORS", 8) >= 16
+    muted_fg = 8 if _HAS_BRIGHT_BLACK else curses.COLOR_WHITE
+
+    curses.init_pair(C_BORDER, curses.COLOR_CYAN, bg)
+    curses.init_pair(C_TEXT, curses.COLOR_WHITE, bg)
+    curses.init_pair(C_DIM, muted_fg, bg)
+    curses.init_pair(C_HIGHLIGHT, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    curses.init_pair(C_GREEN, curses.COLOR_GREEN, bg)
+    curses.init_pair(C_RED, curses.COLOR_RED, bg)
+    curses.init_pair(C_YELLOW, curses.COLOR_YELLOW, bg)
+    curses.init_pair(C_BLUE, curses.COLOR_BLUE, bg)
+    curses.init_pair(C_ACCENT, curses.COLOR_MAGENTA, bg)
+
+
+def dim_attr():
+    return curses.color_pair(C_DIM) if _HAS_BRIGHT_BLACK else (curses.color_pair(C_DIM) | curses.A_DIM)
+
+
+# ─────────────────────────────────────────────────────────
+#  TUI: DRAWING HELPERS
+# ─────────────────────────────────────────────────────────
+
+def put(scr, y, x, s, attr=0):
+    h, w = scr.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    if x < 0:
+        s = s[-x:]
+        x = 0
+    avail = w - x
+    if avail <= 0:
+        return
+    # Avoid writing to bottom-right corner cell (raises curses.error on resize)
+    if y == h - 1 and len(s) >= avail:
+        s = s[:max(0, avail - 1)]
+    else:
+        s = s[:avail]
+    if not s:
+        return
+    try:
+        scr.addstr(y, x, s, attr)
+    except curses.error:
+        pass
+
+
+def hline(scr, y, x, width, attr=0):
+    if width > 0:
+        put(scr, y, x, "─" * width, attr)
+
+
+def disk_info():
+    try:
+        st = os.statvfs("/")
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = total - free
+        pct = used / total * 100 if total > 0 else 0
+        return {"total": total, "used": used, "free": free, "pct": pct}
+    except OSError:
+        return {"total": 0, "used": 0, "free": 0, "pct": 0}
+
+
+_BLOCKS = " ▏▎▍▌▋▊▉█"
+
+
+def draw_bar(scr, y, x, width, pct, color_pair):
+    """Draw a smooth sub-cell precision meter bar."""
+    width = max(1, width)
+    pct = max(0.0, min(100.0, float(pct)))
+    exact = (pct / 100.0) * width
+    full = int(exact)
+    rem = int(round((exact - full) * 8))
+    if rem >= 8:
+        full += 1
+        rem = 0
+    full = min(width, full)
+    bar_attr = curses.color_pair(color_pair) | curses.A_BOLD
+    if full > 0:
+        put(scr, y, x, "█" * full, bar_attr)
+    pos = x + full
+    if rem > 0 and pos < x + width:
+        put(scr, y, pos, _BLOCKS[rem], bar_attr)
+        pos += 1
+    empty = (x + width) - pos
+    if empty > 0:
+        put(scr, y, pos, "─" * empty, dim_attr())
+
+
+def bar_color(pct):
+    if pct > 88:
+        return C_RED
+    elif pct > 72:
+        return C_YELLOW
+    return C_GREEN
+
+
+def draw_header(scr, title_extra="", right_badge=""):
+    _, w = scr.getmaxyx()
+    d = disk_info()
+    m = mem_summary()
+
+    title = f"  sclean{title_extra}"
+    put(scr, 0, 0, title, curses.color_pair(C_BORDER) | curses.A_BOLD)
+    if right_badge:
+        put(scr, 0, max(len(title) + 2, w - len(right_badge) - 2), right_badge,
+            curses.color_pair(C_GREEN) | curses.A_BOLD)
+    hline(scr, 1, 0, w, dim_attr())
+
+    # Dual telemetry row (Disk + RAM side-by-side when wide, compact when narrow)
+    if w >= 84:
+        col_w = (w - 6) // 2
+        bar_w = max(8, min(20, col_w - 28))
+        put(scr, 2, 2, "Disk", dim_attr())
+        draw_bar(scr, 2, 7, bar_w, d["pct"], bar_color(d["pct"]))
+        put(scr, 2, 7 + bar_w + 1, f"{d['pct']:.0f}% · {human(d['free'])} free", dim_attr())
+
+        rx = 2 + col_w + 2
+        put(scr, 2, rx, "RAM", dim_attr())
+        draw_bar(scr, 2, rx + 4, bar_w, m["pct"], bar_color(m["pct"]))
+        z_tag = f" · zram {human(m['zram_compr'])}" if m["zram_compr"] > 0 else ""
+        put(scr, 2, rx + 4 + bar_w + 1, f"{m['pct']:.0f}% · {human(m['avail'])} avail{z_tag}", dim_attr())
+    else:
+        bar_w = max(10, min(w - 30, 32))
+        put(scr, 2, 2, "Disk", dim_attr())
+        draw_bar(scr, 2, 7, bar_w, d["pct"], bar_color(d["pct"]))
+        put(scr, 2, 7 + bar_w + 2, f"{human(d['free'])} free  RAM {m['pct']:.0f}%", dim_attr())
+
+    hline(scr, 3, 0, w, dim_attr())
+
+
+def draw_footer(scr, text):
+    h, w = scr.getmaxyx()
+    hline(scr, h - 2, 0, w, dim_attr())
+    put(scr, h - 1, 2, text, dim_attr())
+
+
+# ─────────────────────────────────────────────────────────
+#  SUDO MANAGEMENT (ON-DEMAND, NON-INTRUSIVE)
+# ─────────────────────────────────────────────────────────
+
+_KEEPALIVE_STARTED = False
+
+
+def _start_sudo_keepalive():
+    """Keep cached sudo credentials alive without ever blocking on a prompt."""
+    global _KEEPALIVE_STARTED
+    if _KEEPALIVE_STARTED:
+        return
+    _KEEPALIVE_STARTED = True
+
+    def keepalive():
+        while True:
+            time.sleep(55)
+            r = subprocess.run(["sudo", "-n", "-v"], capture_output=True)
+            if r.returncode != 0:
+                break
+    threading.Thread(target=keepalive, daemon=True).start()
+
+
+def ensure_sudo():
+    if os.geteuid() == 0:
+        return True
+    if _has_sudo():
+        _start_sudo_keepalive()
+        return True
+    print()
+    print("  ┌─────────────────────────────────────────────┐")
+    print("  │  sclean — Root Authentication               │")
+    print("  │  Selected system tasks need sudo privileges │")
+    print("  └─────────────────────────────────────────────┘")
+    print()
+    result = subprocess.run(["sudo", "-v"])
+    if result.returncode != 0:
+        print("\n  Continuing without root (system-only tasks will skip).\n")
+        time.sleep(0.8)
+        return False
+    print("  ✓ Authenticated.\n")
+    time.sleep(0.2)
+    _start_sudo_keepalive()
+    return True
+
+
+def ensure_sudo_in_tui(scr, chosen, dry_run):
+    """Prompt for sudo only if live cleanup includes root-requiring categories."""
+    if dry_run or os.geteuid() == 0:
+        return
+    if not any(CAT_ROOT.get(c, False) for c in chosen):
+        return
+    if _has_sudo():
+        _start_sudo_keepalive()
+        return
+    try:
+        curses.def_prog_mode()
+        curses.endwin()
+    except curses.error:
+        pass
+    try:
+        ensure_sudo()
+    finally:
+        try:
+            curses.reset_prog_mode()
+            curses.curs_set(0)
+            scr.clear()
+            scr.refresh()
+        except curses.error:
+            pass
+
+
+# ─────────────────────────────────────────────────────────
+#  BACKGROUND LIVE PRE-SCANNER (FOR SCREEN 1 BADGES)
+# ─────────────────────────────────────────────────────────
+
+class LivePreScanner:
+    """Runs non-destructive dry-run probes in background threads for live size badges."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.results = {}   # cat_id -> {"status", "detail", "freed_kb"}
+        self.scanning = False
+        self.done_count = 0
+        self._gen = 0
+
+    def start(self):
+        with self.lock:
+            self._gen += 1
+            gen = self._gen
+            self.results = {}
+            self.done_count = 0
+            self.scanning = True
+
+        # Skip slow or pure-action probes in background badge scan unless trivial
+        skip_probe = {"btrfs-trim", "tmpfiles-clean"}
+
+        def run_all():
+            cats = [c[0] for c in CATEGORIES if c[0] not in skip_probe]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = {pool.submit(CLEANERS[cid], True): cid for cid in cats if cid in CLEANERS}
+                for fut in as_completed(futs):
+                    cid = futs[fut]
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = _clean()
+                    with self.lock:
+                        if self._gen != gen:
+                            return
+                        self.results[cid] = res
+                        self.done_count += 1
+            with self.lock:
+                if self._gen == gen:
+                    self.scanning = False
+
+        threading.Thread(target=run_all, daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.results), self.scanning, self.done_count
+
+
+# ─────────────────────────────────────────────────────────
+#  TUI: SCREEN 1 — CATEGORY SELECTION
+# ─────────────────────────────────────────────────────────
+
+def _build_filtered_rows(query):
+    """Build visual rows matching query: [('cat', idx), ('sep', None), ...]."""
+    q = query.strip().lower()
+    rows = []
+    for i, (cid, label, desc, optin, _) in enumerate(CATEGORIES):
+        if i == OPTIN_START and not q:
+            rows.append(("sep", None))
+        if q and q not in cid.lower() and q not in label.lower() and q not in desc.lower():
+            continue
+        rows.append(("cat", i))
+    return rows
+
+
+def _badge_for(cid, scan_map):
+    """Return (badge_str, badge_kind) for a category row."""
+    res = scan_map.get(cid)
+    if not res:
+        return "", "pending"
+    st = res.get("status", "clean")
+    kb = res.get("freed_kb", 0)
+    if kb > 0:
+        return human_kb(kb), "size"
+    if st == "scanned":
+        return "ready", "ready"
+    if st == "skipped":
+        return "—", "skip"
+    return "clean", "clean"
+
+
+def screen_select(scr, scanner):
+    """Returns (selected_cat_ids, dry_run) or (None, False) if quit."""
+    selected = [not c[3] for c in CATEGORIES]
+    cursor_cat = 0
+    scroll = 0
+    dry_run = False
+    searching = False
+    filter_text = ""
+    flash_msg = ""
+    flash_until = 0.0
+
+    try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    except curses.error:
+        pass
+
+    scr.timeout(120)
+
+    while True:
+        h, w = scr.getmaxyx()
+        scr.erase()
+
+        scan_map, is_scanning, _ = scanner.snapshot()
+        est_selected_kb = sum(
+            scan_map[CATEGORIES[i][0]].get("freed_kb", 0)
+            for i in range(len(CATEGORIES))
+            if selected[i] and CATEGORIES[i][0] in scan_map
+        )
+        sel_count = sum(selected)
+        scan_tag = " · scanning…" if is_scanning else ""
+        right_badge = (f"Est. ~{human_kb(est_selected_kb)}{scan_tag}"
+                       if est_selected_kb > 0 else (f"Scanning…"[0:10] if is_scanning else "Clean"))
+        draw_header(scr, right_badge=right_badge)
+
+        rows = _build_filtered_rows(filter_text)
+        visible_cats = [idx for kind, idx in rows if kind == "cat"]
+        if visible_cats and cursor_cat not in visible_cats:
+            cursor_cat = visible_cats[0]
+        cat_to_row = {idx: r_idx for r_idx, (kind, idx) in enumerate(rows) if kind == "cat"}
+
+        # Sub-header / search bar on row 4
+        if searching or filter_text:
+            caret = "▌" if searching else ""
+            put(scr, 4, 2, f"/ {filter_text}{caret}", curses.color_pair(C_YELLOW) | curses.A_BOLD)
+            hint = "Enter:done  Esc:clear" if searching else "Esc:clear filter  /:edit"
+            put(scr, 4, max(24, w - len(hint) - 2), hint, dim_attr())
+        else:
+            put(scr, 4, 2, "Categories", curses.color_pair(C_TEXT) | curses.A_BOLD)
+            counter = f"{sel_count}/{len(CATEGORIES)} selected"
+            put(scr, 4, max(16, w - len(counter) - 2), counter, curses.color_pair(C_BORDER))
+
+        list_y = 5
+        dr_y = h - 3
+        list_h = max(1, dr_y - list_y)
+
+        if cursor_cat in cat_to_row:
+            cur_row = cat_to_row[cursor_cat]
+            if cur_row < scroll:
+                scroll = cur_row
+                if cursor_cat == OPTIN_START and scroll > 0 and rows[scroll - 1][0] == "sep":
+                    scroll -= 1
+            if cur_row >= scroll + list_h:
+                scroll = cur_row - list_h + 1
+        scroll = max(0, min(scroll, max(0, len(rows) - list_h)))
+
+        if not rows:
+            put(scr, list_y + 1, 4, f'No categories match "{filter_text}"', dim_attr())
+
+        for vi in range(list_h):
+            r_idx = scroll + vi
+            if r_idx >= len(rows):
+                break
+            kind, i = rows[r_idx]
+            y = list_y + vi
+
+            if kind == "sep":
+                put(scr, y, 2, "── Opt-in & System Tools ", curses.color_pair(C_ACCENT))
+                hline(scr, y, 27, max(0, w - 29), curses.color_pair(C_ACCENT) | curses.A_DIM)
+                continue
+
+            cat_id, label, desc, optin, needs_root = CATEGORIES[i]
+            is_cur = (i == cursor_cat)
+            check = "✓" if selected[i] else " "
+            badge, bkind = _badge_for(cat_id, scan_map)
+            badge_w = len(badge) + 2 if badge else 0
+            desc_avail = max(0, w - 31 - badge_w - 2)
+
+            if is_cur:
+                row_attr = curses.color_pair(C_HIGHLIGHT)
+                put(scr, y, 1, " " * max(1, w - 2), row_attr)
+                put(scr, y, 2, f" [{check}] {label:<19s} {desc[:desc_avail]}", row_attr)
+                if badge:
+                    put(scr, y, max(28, w - len(badge) - 3), badge, row_attr | curses.A_BOLD)
+            else:
+                check_attr = (curses.color_pair(C_GREEN) | curses.A_BOLD
+                              if selected[i] else dim_attr())
+                put(scr, y, 3, f"[{check}]", check_attr)
+                label_attr = curses.color_pair(C_TEXT) if not optin else curses.color_pair(C_ACCENT)
+                put(scr, y, 7, f"{label:<19s}", label_attr)
+                put(scr, y, 27, desc[:desc_avail], dim_attr())
+                if badge:
+                    if bkind == "size":
+                        b_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+                    elif bkind == "ready":
+                        b_attr = curses.color_pair(C_BORDER)
+                    else:
+                        b_attr = dim_attr()
+                    put(scr, y, max(28, w - len(badge) - 3), badge, b_attr)
+
+        if scroll > 0:
+            put(scr, list_y, w - 1, "▲", curses.color_pair(C_BORDER))
+        if scroll + list_h < len(rows):
+            put(scr, list_y + list_h - 1, w - 1, "▼", curses.color_pair(C_BORDER))
+
+        # Dry-run toggle / flash message row
+        if flash_msg and time.monotonic() < flash_until:
+            put(scr, dr_y, 2, f"  ! {flash_msg}", curses.color_pair(C_RED) | curses.A_BOLD)
+        else:
+            dr_check = "✓" if dry_run else " "
+            dr_attr = (curses.color_pair(C_YELLOW) | curses.A_BOLD if dry_run else dim_attr())
+            put(scr, dr_y, 2, f" [{dr_check}] Dry run (Tab) — preview only, nothing deleted", dr_attr)
+
+        draw_footer(
+            scr,
+            "↑↓/jk:move  Space:toggle  /:search  C:reclaimable  B:boost  A/N/D:sel  R:rescan  Enter:run  Q:quit",
+        )
+        scr.refresh()
+
+        key = scr.getch()
+        if key == -1:
+            continue
+        if key == curses.KEY_RESIZE:
+            continue
+
+        # Mouse handling (click row to toggle, click dry-run, wheel scroll)
+        if key == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                    if visible_cats and cursor_cat in visible_cats:
+                        pos = visible_cats.index(cursor_cat)
+                        cursor_cat = visible_cats[max(0, pos - 2)]
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    if visible_cats and cursor_cat in visible_cats:
+                        pos = visible_cats.index(cursor_cat)
+                        cursor_cat = visible_cats[min(len(visible_cats) - 1, pos + 2)]
+                elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    if my == dr_y:
+                        dry_run = not dry_run
+                    elif list_y <= my < list_y + list_h:
+                        r_idx = scroll + (my - list_y)
+                        if 0 <= r_idx < len(rows) and rows[r_idx][0] == "cat":
+                            clicked = rows[r_idx][1]
+                            cursor_cat = clicked
+                            selected[clicked] = not selected[clicked]
+            except curses.error:
+                pass
+            continue
+
+        # Search input mode
+        if searching:
+            if key == 27:  # Esc
+                searching = False
+                filter_text = ""
+            elif key in (10, 13, curses.KEY_ENTER):
+                searching = False
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                filter_text = filter_text[:-1]
+            elif key == curses.KEY_UP and visible_cats:
+                pos = visible_cats.index(cursor_cat)
+                cursor_cat = visible_cats[max(0, pos - 1)]
+            elif key == curses.KEY_DOWN and visible_cats:
+                pos = visible_cats.index(cursor_cat)
+                cursor_cat = visible_cats[min(len(visible_cats) - 1, pos + 1)]
+            elif 32 <= key <= 126:
+                filter_text += chr(key)
+            continue
+
+        # Normal navigation mode
+        if key == 27:  # Esc clears active filter, or quits if none
+            if filter_text:
+                filter_text = ""
+            else:
+                scr.timeout(-1)
+                return None, False
+        elif key == ord("/"):
+            searching = True
+        elif key in (curses.KEY_UP, ord("k")) and visible_cats:
+            pos = visible_cats.index(cursor_cat)
+            cursor_cat = visible_cats[max(0, pos - 1)]
+        elif key in (curses.KEY_DOWN, ord("j")) and visible_cats:
+            pos = visible_cats.index(cursor_cat)
+            cursor_cat = visible_cats[min(len(visible_cats) - 1, pos + 1)]
+        elif key == curses.KEY_PPAGE and visible_cats:
+            pos = visible_cats.index(cursor_cat)
+            cursor_cat = visible_cats[max(0, pos - max(1, list_h - 2))]
+        elif key == curses.KEY_NPAGE and visible_cats:
+            pos = visible_cats.index(cursor_cat)
+            cursor_cat = visible_cats[min(len(visible_cats) - 1, pos + max(1, list_h - 2))]
+        elif key in (curses.KEY_HOME, ord("g")) and visible_cats:
+            cursor_cat = visible_cats[0]
+        elif key in (curses.KEY_END, ord("G")) and visible_cats:
+            cursor_cat = visible_cats[-1]
+        elif key in (ord("o"), ord("O")):
+            filter_text = ""
+            cursor_cat = OPTIN_START
+        elif key == ord(" ") and visible_cats:
+            selected[cursor_cat] = not selected[cursor_cat]
+        elif key in (ord("a"), ord("A")):
+            selected = [True] * len(CATEGORIES)
+        elif key in (ord("n"), ord("N")):
+            selected = [False] * len(CATEGORIES)
+        elif key in (ord("d"), ord("D")):
+            selected = [not c[3] for c in CATEGORIES]
+        elif key in (ord("c"), ord("C")):
+            # Smart select: only default/safe categories that actually have >0 KB reclaimable
+            any_reclaim = False
+            next_sel = [False] * len(CATEGORIES)
+            for idx, (cid, _, _, optin, _) in enumerate(CATEGORIES):
+                if not optin and scan_map.get(cid, {}).get("freed_kb", 0) > 0:
+                    next_sel[idx] = True
+                    any_reclaim = True
+            if any_reclaim:
+                selected = next_sel
+            else:
+                flash_msg = "No reclaimable cache detected yet."
+                flash_until = time.monotonic() + 1.8
+        elif key in (ord("b"), ord("B")):
+            # Quick Session Boost preset
+            selected = [c[0] in ("session-boost", "stale-procs") for c in CATEGORIES]
+            cursor_cat = CAT_INDEX["session-boost"]
+        elif key in (ord("r"), ord("R")):
+            scanner.start()
+        elif key == 9:  # Tab
+            dry_run = not dry_run
+        elif key in (10, 13, curses.KEY_ENTER):
+            chosen = [CATEGORIES[i][0] for i in range(len(CATEGORIES)) if selected[i]]
+            if not chosen:
+                flash_msg = "Select at least one category first."
+                flash_until = time.monotonic() + 1.8
+                continue
+            scr.timeout(-1)
+            return chosen, dry_run
+        elif key in (ord("q"), ord("Q")):
+            scr.timeout(-1)
+            return None, False
+
+
+# ─────────────────────────────────────────────────────────
+#  TUI: SCREEN 2 — CLEANUP PROGRESS
+# ─────────────────────────────────────────────────────────
+
+def screen_progress(scr, selected, dry_run):
+    """Run cleanup and show structured progress. Returns (state, freed_kb, elapsed_sec)."""
+    chosen_set = set(selected)
+    ordered = [c for c in EXEC_ORDER if c in chosen_set]
+    total = len(ordered)
+
+    state = {c: {"status": "pending", "detail": "", "freed": "", "freed_kb": 0} for c in ordered}
+    current_step = [0]
+    done = [False]
+    cancelled = [False]
+    freed_total = [0]
+    started_at = time.monotonic()
+
+    def worker():
+        for i, cat in enumerate(ordered):
+            if cancelled[0]:
+                state[cat]["status"] = "skipped"
+                state[cat]["detail"] = "cancelled"
+                continue
+            current_step[0] = i + 1
+            state[cat]["status"] = "running"
+            try:
+                cleaner = CLEANERS.get(cat)
+                result = cleaner(dry_run) if cleaner else _clean("unknown category")
+                state[cat]["status"] = result["status"]
+                state[cat]["detail"] = result["detail"]
+                state[cat]["freed_kb"] = result["freed_kb"]
+                if result["freed_kb"] > 0:
+                    state[cat]["freed"] = human_kb(result["freed_kb"])
+                    freed_total[0] += result["freed_kb"]
+            except Exception as e:
+                state[cat]["status"] = "clean"
+                state[cat]["detail"] = f"error: {e}"
+        done[0] = True
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    frame = 0
+    scroll = 0
+    auto_follow = True
+
+    scr.nodelay(True)
+    scr.timeout(60)
+
+    while not done[0]:
+        h, w = scr.getmaxyx()
+        scr.erase()
+
+        elapsed = time.monotonic() - started_at
+        mode = "Dry Run" if dry_run else "Cleaning"
+        s = spinner[frame % len(spinner)]
+        live_badge = f"{human_kb(freed_total[0])} · {elapsed:.1f}s" if freed_total[0] > 0 else f"{elapsed:.1f}s"
+        draw_header(scr, f" — {s} {mode}", right_badge=live_badge)
+
+        progress = current_step[0] / max(total, 1)
+        bar_w = max(10, min(w - 24, 48))
+        put(scr, 4, 2, "Progress", curses.color_pair(C_TEXT) | curses.A_BOLD)
+        draw_bar(scr, 4, 12, bar_w, progress * 100, C_GREEN)
+        put(scr, 4, 12 + bar_w + 2, f"{current_step[0]}/{total}", curses.color_pair(C_BORDER))
+
+        list_y = 6
+        list_h = max(1, h - 8)
+
+        if auto_follow and len(ordered) > list_h:
+            active_idx = max(0, current_step[0] - 1)
+            if active_idx >= scroll + list_h - 2:
+                scroll = active_idx - list_h + 3
+            scroll = max(0, min(scroll, len(ordered) - list_h))
+
+        for vi in range(min(list_h, len(ordered) - scroll)):
+            idx = scroll + vi
+            if idx >= len(ordered):
+                break
+            cat = ordered[idx]
+            y = list_y + vi
+            st = state[cat]
+            label = CAT_LABEL.get(cat, cat)
+
+            if st["status"] == "freed":
+                icon = "✓"
+                icon_attr = curses.color_pair(C_GREEN) | curses.A_BOLD
+                detail = st["detail"] or (f"freed {st['freed']}" if st["freed"] else "cleaned")
+                detail_attr = curses.color_pair(C_GREEN) | curses.A_BOLD
+            elif st["status"] == "clean":
+                icon = "✓"
+                icon_attr = curses.color_pair(C_GREEN)
+                detail = st["detail"] or "nothing to clean"
+                detail_attr = dim_attr()
+            elif st["status"] == "scanned":
+                icon = "~"
+                icon_attr = curses.color_pair(C_YELLOW)
+                detail = st["detail"] or "scanned"
+                detail_attr = curses.color_pair(C_YELLOW)
+            elif st["status"] == "running":
+                icon = spinner[frame % len(spinner)]
+                icon_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+                detail = "working…"
+                detail_attr = curses.color_pair(C_YELLOW)
+            elif st["status"] == "skipped":
+                icon = "—"
+                icon_attr = dim_attr()
+                detail = st["detail"] or "skipped"
+                detail_attr = dim_attr()
+            else:
+                icon = "·"
+                icon_attr = dim_attr()
+                detail = ""
+                detail_attr = dim_attr()
+
+            put(scr, y, 3, icon, icon_attr)
+            put(scr, y, 6, f"{label:<20s}", curses.color_pair(C_TEXT))
+            put(scr, y, 27, detail[:max(0, w - 29)], detail_attr)
+
+        draw_footer(scr, "↑↓:scroll  Esc:stop after current task")
+        scr.refresh()
+        frame += 1
+        k = scr.getch()
+        if k == 27:
+            cancelled[0] = True
+        elif k in (curses.KEY_UP, ord("k")):
+            auto_follow = False
+            scroll = max(0, scroll - 1)
+        elif k in (curses.KEY_DOWN, ord("j")):
+            auto_follow = False
+            scroll = min(max(0, len(ordered) - list_h), scroll + 1)
+
+    thread.join(timeout=2.0)
+    scr.nodelay(False)
+    scr.timeout(-1)
+
+    return state, freed_total[0], time.monotonic() - started_at
+
+
+# ─────────────────────────────────────────────────────────
+#  TUI: SCREEN 3 — SUMMARY
+# ─────────────────────────────────────────────────────────
+
+def screen_summary(scr, state, disk_before, freed_kb, dry_run, elapsed_sec):
+    disk_after = disk_info()
+    ordered = list(state.keys())
+
+    # Sort impactful rows largest-first so big wins stand out immediately
+    freed_cats = sorted(
+        [(c, state[c]) for c in ordered if state[c]["status"] == "freed"],
+        key=lambda kv: -kv[1].get("freed_kb", 0),
+    )
+    scanned_cats = sorted(
+        [(c, state[c]) for c in ordered if state[c]["status"] == "scanned"],
+        key=lambda kv: -kv[1].get("freed_kb", 0),
+    )
+    clean_cats = [(c, state[c]) for c in ordered if state[c]["status"] == "clean"]
+    skipped_cats = [(c, state[c]) for c in ordered if state[c]["status"] == "skipped"]
+
+    # Surface info-only audit lines (pacnew, foreign-packages, unowned-files) even when "clean"
+    info_cats = [(c, st) for c, st in clean_cats if c in ("pacnew", "foreign-packages", "unowned-files", "session-boost") and st["detail"]]
+
+    summary_rows = []
+    for cat_id, st in freed_cats:
+        summary_rows.append(("freed", CAT_LABEL.get(cat_id, cat_id),
+                             st["detail"] or st["freed"] or "cleaned"))
+    if dry_run:
+        for cat_id, st in scanned_cats:
+            summary_rows.append(("scanned", CAT_LABEL.get(cat_id, cat_id), st["detail"]))
+    for cat_id, st in info_cats:
+        summary_rows.append(("info", CAT_LABEL.get(cat_id, cat_id), st["detail"]))
+    if skipped_cats:
+        names = ", ".join(CAT_LABEL.get(c, c) for c, _ in skipped_cats[:4])
+        extra = f" +{len(skipped_cats) - 4}" if len(skipped_cats) > 4 else ""
+        summary_rows.append(("skipped", f"{len(skipped_cats)} skipped", f"{names}{extra}"))
+    if clean_cats:
+        word = "category" if len(clean_cats) == 1 else "categories"
+        summary_rows.append(("clean", f"{len(clean_cats)} {word} already clean", ""))
+
+    scroll = 0
+
+    while True:
+        h, w = scr.getmaxyx()
+        scr.erase()
+
+        badge = f"Done in {elapsed_sec:.1f}s"
+        if dry_run:
+            draw_header(scr, " — Dry Run Preview", right_badge=badge)
+        else:
+            draw_header(scr, " — Cleanup Complete ✓", right_badge=badge)
+
+        y = 4
+        if freed_kb > 0 and not dry_run:
+            put(scr, y, 2, f"Total freed: {human_kb(freed_kb)}",
+                curses.color_pair(C_GREEN) | curses.A_BOLD)
+        elif dry_run and freed_kb > 0:
+            put(scr, y, 2, f"Estimated reclaimable: ~{human_kb(freed_kb)}  (press X to clean now)",
+                curses.color_pair(C_YELLOW) | curses.A_BOLD)
+        elif dry_run:
+            put(scr, y, 2, "Dry run complete — nothing to delete",
+                curses.color_pair(C_YELLOW))
+        elif freed_cats:
+            put(scr, y, 2, f"Completed {_plural(len(freed_cats), 'action')} ✓",
+                curses.color_pair(C_GREEN) | curses.A_BOLD)
+        else:
+            put(scr, y, 2, "System was already clean ✓", dim_attr())
+        y += 2
+
+        bar_w = max(10, min(w - 34, 42))
+        put(scr, y, 2, "Before", dim_attr())
+        draw_bar(scr, y, 10, bar_w, disk_before["pct"], bar_color(disk_before["pct"]))
+        put(scr, y, 10 + bar_w + 2, f"{disk_before['pct']:.1f}% ({human(disk_before['free'])} free)",
+            dim_attr())
+
+        if not dry_run:
+            y += 1
+            put(scr, y, 2, "After ", dim_attr())
+            draw_bar(scr, y, 10, bar_w, disk_after["pct"], bar_color(disk_after["pct"]))
+            put(scr, y, 10 + bar_w + 2, f"{disk_after['pct']:.1f}% ({human(disk_after['free'])} free)",
+                curses.color_pair(C_GREEN))
+        y += 2
+
+        hline(scr, y, 2, w - 4, dim_attr())
+        y += 1
+
+        max_rows = max(1, h - y - 3)
+        scroll = max(0, min(scroll, max(0, len(summary_rows) - max_rows)))
+
+        for row in range(min(max_rows, len(summary_rows) - scroll)):
+            kind, label, detail = summary_rows[scroll + row]
+            ry = y + row
+            if kind == "freed":
+                put(scr, ry, 3, "✓", curses.color_pair(C_GREEN) | curses.A_BOLD)
+                put(scr, ry, 6, f"{label:<20s}", curses.color_pair(C_TEXT))
+                put(scr, ry, 27, detail[:max(0, w - 29)],
+                    curses.color_pair(C_GREEN) | curses.A_BOLD)
+            elif kind == "scanned":
+                put(scr, ry, 3, "~", curses.color_pair(C_YELLOW))
+                put(scr, ry, 6, f"{label:<20s}", curses.color_pair(C_TEXT))
+                put(scr, ry, 27, detail[:max(0, w - 29)], curses.color_pair(C_YELLOW))
+            elif kind == "info":
+                put(scr, ry, 3, "i", curses.color_pair(C_BORDER))
+                put(scr, ry, 6, f"{label:<20s}", curses.color_pair(C_TEXT))
+                put(scr, ry, 27, detail[:max(0, w - 29)], curses.color_pair(C_BORDER))
+            elif kind == "skipped":
+                put(scr, ry, 3, "—", dim_attr())
+                put(scr, ry, 6, f"{label:<20s}", dim_attr())
+                put(scr, ry, 27, detail[:max(0, w - 29)], dim_attr())
+            else:
+                put(scr, ry, 3, "·", dim_attr())
+                put(scr, ry, 6, label[:max(0, w - 9)], dim_attr())
+
+        if scroll > 0:
+            put(scr, y, w - 1, "▲", curses.color_pair(C_BORDER))
+        if scroll + max_rows < len(summary_rows):
+            put(scr, y + max_rows - 1, w - 1, "▼", curses.color_pair(C_BORDER))
+
+        footer = ("↑↓/jk:scroll  X:clean these now  B:back to menu  Q:quit"
+                  if dry_run else "↑↓/jk:scroll  B:back to menu  Q:quit")
+        draw_footer(scr, footer)
+        scr.refresh()
+
+        key = scr.getch()
+        if key == curses.KEY_RESIZE:
+            continue
+        elif key == curses.KEY_MOUSE:
+            try:
+                _, _, _, _, bstate = curses.getmouse()
+                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                    scroll = max(0, scroll - 2)
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    scroll = min(max(0, len(summary_rows) - max_rows), scroll + 2)
+            except curses.error:
+                pass
+        elif key in (curses.KEY_UP, ord("k")):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            scroll = min(max(0, len(summary_rows) - max_rows), scroll + 1)
+        elif dry_run and key in (ord("x"), ord("X")):
+            return "execute_now"
+        elif key in (ord("q"), ord("Q"), 27):
+            return "quit"
+        elif key in (ord("b"), ord("B")):
+            return "again"
+
+
+# ─────────────────────────────────────────────────────────
+#  CLI MODE
+# ─────────────────────────────────────────────────────────
+
+def _validate_category_names(names, flag_name):
+    unknown = [n for n in names if n not in CLEANERS]
+    if not unknown:
+        return True
+    import difflib
+    all_ids = list(CLEANERS.keys())
+    for bad in unknown:
+        matches = difflib.get_close_matches(bad, all_ids, n=2, cutoff=0.5)
+        hint = f" (did you mean: {', '.join(matches)}?)" if matches else " (run `sclean --list`)"
+        print(f"sclean: unknown category '{bad}' in {flag_name}{hint}", file=sys.stderr)
+    return False
+
+
+def cli_main():
+    """Handle CLI mode (non-TUI)."""
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog="sclean",
+        description="sclean — System Cleanup & Session Boost Tool for Arch Linux",
+    )
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="Preview reclaimable space without deleting anything")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="Skip confirmation prompts")
+    parser.add_argument("--no-sudo", action="store_true",
+                        help="Never prompt for sudo (user-space cleaners only)")
+    parser.add_argument("--only", type=str, metavar="CATS",
+                        help="Run ONLY specified categories (comma-separated)")
+    parser.add_argument("--skip", type=str, metavar="CATS",
+                        help="Skip specified categories (comma-separated)")
+    parser.add_argument("--list", action="store_true",
+                        help="List all cleanup categories and exit")
+    parser.add_argument("--status", action="store_true",
+                        help="Quick parallel scan of disk, RAM, and reclaimable space")
+    parser.add_argument("--json", action="store_true",
+                        help="Emit machine-readable JSON output")
+    parser.add_argument("--boost", action="store_true",
+                        help="Session speed-up: drop caches, compact RAM, kill stale procs")
+    parser.add_argument("--boost-hard", action="store_true",
+                        help="Like --boost, plus quit heavy browsers/Electron apps")
+    parser.add_argument("-V", "--version", action="version", version=f"sclean {VERSION}")
+    args = parser.parse_args()
+
+    if args.list:
+        if args.json:
+            out = [
+                {"id": cid, "label": lbl, "description": desc, "optIn": optin, "needsRoot": root}
+                for cid, lbl, desc, optin, root in CATEGORIES
+            ]
+            print(json.dumps(out, indent=2))
+            return
+        print("\nDefault categories:\n")
+        for cid, label, desc, optin, root in CATEGORIES:
+            if not optin:
+                rtag = " [root]" if root else ""
+                print(f"  {cid:<20s} {desc}{rtag}")
+        print("\nOpt-in categories (--only <id>):\n")
+        for cid, label, desc, optin, root in CATEGORIES:
+            if optin:
+                rtag = " [root]" if root else ""
+                print(f"  {cid:<20s} {desc}{rtag}")
+        print("\nShortcuts:")
+        print("  sclean --status      fast parallel overview of disk, RAM & reclaimable space")
+        print("  sclean --boost       reclaim RAM (caches/compact/stale procs)")
+        print("  sclean --boost-hard  also quit browsers/Electron apps\n")
+        return
+
+    if args.status:
+        d = disk_info()
+        m = mem_summary()
+        default_ids = [c[0] for c in CATEGORIES if not c[3]]
+        results = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {pool.submit(CLEANERS[cid], True): cid for cid in default_ids}
+            for fut in as_completed(futs):
+                results[futs[fut]] = fut.result()
+        total_kb = sum(r["freed_kb"] for r in results.values())
+        top = sorted(
+            [(cid, results[cid]["freed_kb"]) for cid in default_ids if results[cid]["freed_kb"] > 0],
+            key=lambda x: -x[1],
+        )
+        if args.json:
+            print(json.dumps({
+                "disk": d,
+                "memory": m,
+                "reclaimable_kb": total_kb,
+                "categories": {cid: results[cid] for cid in default_ids},
+            }, indent=2))
+            return
+        print(f"\n  Disk:  {human(d['used'])} / {human(d['total'])} ({d['pct']:.1f}%) · {human(d['free'])} free")
+        z_str = f" · zram {human(m['zram_compr'])}" if m["zram_compr"] > 0 else ""
+        print(f"  RAM:   {human(m['used'])} / {human(m['total'])} ({m['pct']:.1f}%) · {human(m['avail'])} avail{z_str}")
+        print(f"  Junk:  ~{human_kb(total_kb)} safely reclaimable across {len(top)} categories")
+        if top:
+            top_str = ", ".join(f"{CAT_LABEL[c]} ({human_kb(k)})" for c, k in top[:5])
+            print(f"  Top:   {top_str}")
+        print()
+        return
+
+    if args.boost or args.boost_hard:
+        cats = ["session-boost"]
+        if args.boost_hard:
+            cats.append("heavy-apps")
+    elif args.only:
+        raw_only = [c.strip() for c in args.only.split(",") if c.strip()]
+        if not _validate_category_names(raw_only, "--only"):
+            sys.exit(2)
+        only_set = set(raw_only)
+        cats = [c for c in EXEC_ORDER if c in only_set]
+    else:
+        cats = [c[0] for c in CATEGORIES if not c[3]]
+
+    if args.skip:
+        raw_skip = [c.strip() for c in args.skip.split(",") if c.strip()]
+        if not _validate_category_names(raw_skip, "--skip"):
+            sys.exit(2)
+        skip_set = set(raw_skip)
+        cats = [c for c in cats if c not in skip_set]
+
+    total = len(cats)
+    if total == 0:
+        if args.json:
+            print(json.dumps({"freed_kb": 0, "results": {}}))
+        else:
+            print("  No categories selected.")
+        return
+
+    if not args.dry_run and not args.yes and not args.json:
+        print(f"\n  sclean will run {_plural(total, 'cleanup category', 'cleanup categories')}.")
+        try:
+            answer = input("  Continue? [Y/n]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n  Cancelled.")
+            return
+        if answer and not answer.lower().startswith("y"):
+            print("  Cancelled.")
+            return
+
+    needs_root = any(CAT_ROOT.get(c, False) for c in cats)
+    if not args.dry_run and not args.no_sudo and needs_root and not args.json:
+        ensure_sudo()
+
+    started = time.monotonic()
+    total_freed = 0
+    results_out = {}
+
+    if args.dry_run and total > 1:
+        # Parallelize dry-run scans for ~3-4x faster CLI previews
+        if not args.json:
+            print(f"\n  sclean — Dry Run ({total} categories)\n")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {pool.submit(CLEANERS[cat], True): cat for cat in cats}
+            for fut in as_completed(futs):
+                results_out[futs[fut]] = fut.result()
+        for i, cat in enumerate(cats, 1):
+            label = CAT_LABEL.get(cat, cat)
+            result = results_out[cat]
+            total_freed += result["freed_kb"]
+            if not args.json:
+                icon = {"scanned": "~", "skipped": "—", "freed": "✓"}.get(result["status"], "·")
+                print(f"  [{i:>2d}/{total}] {label:<20s} {icon} {result['detail']}")
+    else:
+        if not args.json:
+            mode = "Dry Run" if args.dry_run else "Cleanup"
+            print(f"\n  sclean — {mode} ({total} categories)\n")
+        for i, cat in enumerate(cats, 1):
+            label = CAT_LABEL.get(cat, cat)
+            if not args.json:
+                print(f"  [{i:>2d}/{total}] {label:<20s}", end=" ", flush=True)
+            result = CLEANERS[cat](args.dry_run)
+            results_out[cat] = result
+            total_freed += result["freed_kb"]
+            if not args.json:
+                icon = {"freed": "✓", "scanned": "~", "skipped": "—"}.get(result["status"], "·")
+                print(f"{icon} {result['detail']}")
+
+    elapsed = time.monotonic() - started
+    if args.json:
+        print(json.dumps({
+            "dry_run": args.dry_run,
+            "freed_kb": total_freed,
+            "elapsed_sec": round(elapsed, 3),
+            "results": results_out,
+        }, indent=2))
+        return
+
+    print()
+    if args.dry_run:
+        if total_freed > 0:
+            print(f"  Estimated reclaimable: ~{human_kb(total_freed)}  ({elapsed:.2f}s)")
+        print("  (dry run — nothing was deleted)")
+    elif total_freed > 0:
+        print(f"  Total freed: {human_kb(total_freed)}  ({elapsed:.2f}s)")
+    else:
+        print(f"  Completed in {elapsed:.2f}s.")
+    print()
+
+
+# ─────────────────────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────────────────────
+
+def tui_main(stdscr):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    init_colors()
+
+    scanner = LivePreScanner()
+    scanner.start()
+
+    while True:
+        chosen, dry_run = screen_select(stdscr, scanner)
+        if chosen is None:
+            break
+        while True:
+            ensure_sudo_in_tui(stdscr, chosen, dry_run)
+            disk_before = disk_info()
+            state, freed_kb, elapsed_sec = screen_progress(stdscr, chosen, dry_run)
+            action = screen_summary(stdscr, state, disk_before, freed_kb, dry_run, elapsed_sec)
+            if action == "execute_now":
+                dry_run = False
+                continue
+            break
+        if action == "quit":
+            break
+        scanner.start()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+    if len(sys.argv) > 1:
+        cli_main()
+    else:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print("sclean: interactive mode requires a terminal. Use --help for CLI options.",
+                  file=sys.stderr)
+            sys.exit(1)
+        os.environ.setdefault("ESCDELAY", "25")
+        curses.wrapper(tui_main)
